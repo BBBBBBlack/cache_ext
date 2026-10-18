@@ -70,6 +70,7 @@ usage() {
     echo "  disable_readahead: 默认 false；true 时临时将 DB 所在块设备 readahead 设为 0，退出时恢复"
     echo "  readahead_kb: 默认 default，即不修改；传入非负整数 N 时临时将 DB 所在块设备 read_ahead_kb 设为 N，退出时恢复"
     echo "  skip_baseline: 默认 false；true 时跳过 Baseline 阶段；当前 JSON 中不会写入 baseline"
+    echo "  policy_loader: 可选独立 loader 路径；默认 policies/cache_ext_<policy>.out"
     echo ""
     echo "示例:"
     echo "  $0 17 s3fifo"
@@ -122,6 +123,7 @@ BASELINE_CGROUP_NAME="baseline_test"
 DISABLE_READAHEAD=false
 READAHEAD_KB="default"
 SKIP_BASELINE=false
+POLICY_LOADER="$POLICY_PATH/cache_ext_${POLICY_NAME}.out"
 for arg in "${@:3}"; do
     case "$arg" in
         test_leveldb_io=*|sst_sample_every=*|diagnostic_*=*)
@@ -187,6 +189,10 @@ for arg in "${@:3}"; do
                     ;;
             esac
             ;;
+        policy_loader=*)
+            [ -n "${arg#*=}" ] || { echo "[Error] policy_loader 不能为空" >&2; exit 2; }
+            POLICY_LOADER=$(realpath -m -- "${arg#*=}")
+            ;;
         results_dir=*)
             if [ -z "${arg#*=}" ]; then
                 echo "[Error] results_dir 不能为空"
@@ -224,6 +230,16 @@ for arg in "${@:3}"; do
             ;;
     esac
 done
+
+if [ ! -x "$POLICY_LOADER" ]; then
+    echo "[Error] Missing executable policy loader: $POLICY_LOADER" >&2
+    exit 2
+fi
+# The benchmark uses this basename to supply the S3FIFO capacity argument.
+if [ "$POLICY_NAME" = s3fifo ] && [ "$(basename -- "$POLICY_LOADER")" != cache_ext_s3fifo.out ]; then
+    echo "[Error] S3FIFO loader must retain basename cache_ext_s3fifo.out" >&2
+    exit 2
+fi
 
 if [ -z "$PERF_MODE" ]; then
     if [ "$TEST_PERF" = "true" ]; then
@@ -780,7 +796,7 @@ echo "--------------------------------------------------------"
 start_memory_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
 start_pcache_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
 start_perf_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
-run_benchmark_with_throughput "direct_${POLICY_NAME}" --policy-loader "$POLICY_PATH/cache_ext_${POLICY_NAME}.out"
+run_benchmark_with_throughput "direct_${POLICY_NAME}" --policy-loader "$POLICY_LOADER"
 stop_perf_monitor
 stop_pcache_monitor
 stop_memory_monitor

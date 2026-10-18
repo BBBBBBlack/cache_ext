@@ -6,19 +6,19 @@ SCRIPT_DIR=$(dirname "$(realpath "$0")")
 # Set one or more policies here, for example:
 # POLICIES=(s3fifo fifo lfu)
 POLICIES=(s3fifo)
-CLUSTERS=(17 18 20 24 25)
+CLUSTERS=(17)
 
-REPETITIONS="${REPETITIONS:-1}"
+REPETITIONS="${REPETITIONS:-2}"
 TEST_MEMORY="${TEST_MEMORY:-true}"
 MEMORY_INTERVAL="${MEMORY_INTERVAL:-5}"
 CACHE_EXT_CGROUP="${CACHE_EXT_CGROUP:-cache_ext_ctest}"
 BASELINE_CGROUP="${BASELINE_CGROUP:-btest}"
-RUNTIME="${RUNTIME:-3600}"
+RUNTIME="${RUNTIME:-1200}"
 WARMUP="${WARMUP:-45}"
 TRACE_NR_OP_MODE="${TRACE_NR_OP_MODE:-ignore-nr-op}"
 RESULTS_DIR="${RESULTS_DIR:-$SCRIPT_DIR/../../results}"
 WSS_CSV="${WSS_CSV:-/root/data/twitter/traces/twitter_wss.csv}"
-CGROUP_PCT="${CGROUP_PCT:-50}"
+CGROUP_PCT="${CGROUP_PCT:-60}"
 MAX_CGROUP_BYTES="${MAX_CGROUP_BYTES:-$((12 * 1024 * 1024 * 1024))}"
 LOCAL_TRACES_DIR="${LOCAL_TRACES_DIR:-/root/data/twitter/traces}"
 REMOTE_HOST="${REMOTE_HOST:-root@10.26.43.163}"
@@ -235,7 +235,7 @@ for cluster in "${CLUSTERS[@]}"; do
             mkdir -p -- "$run_parent"
 
             # for test_perf in true false; do
-            for test_perf in true; do
+            for test_perf in false; do
                 if [ "$test_perf" = "true" ]; then
                     mode_label="perf"
                     effective_perf_mode="$PERF_RUN_MODE"
@@ -267,9 +267,9 @@ for cluster in "${CLUSTERS[@]}"; do
                     "memory_poll=$MEMORY_POLL"
                 )
 
-                if [ "${baseline_done[$baseline_key]:-false}" = "true" ]; then
-                    cmd+=("skip_baseline=true")
-                fi
+                # if [ "${baseline_done[$baseline_key]:-false}" = "true" ]; then
+                cmd+=("skip_baseline=true")
+                # fi
 
                 printf '%q ' "${cmd[@]}" > "$run_dir/command.sh"
                 printf '\n' >> "$run_dir/command.sh"
