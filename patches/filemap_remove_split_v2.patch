@@ -1,0 +1,25 @@
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -284,16 +284,21 @@
+ void filemap_remove_folio(struct folio *folio)
+ {
+ 	struct address_space *mapping = folio->mapping;
++	struct cache_ext_delete_ctx delete_ctx;
+ 
+ 	BUG_ON(!folio_test_locked(folio));
+ 	spin_lock(&mapping->host->i_lock);
+ 	xa_lock_irq(&mapping->i_pages);
+-	__filemap_remove_folio(folio, NULL);
++	__filemap_remove_folio_begin(folio, NULL, &delete_ctx);
+ 	xa_unlock_irq(&mapping->i_pages);
+ 	if (mapping_shrinkable(mapping))
+ 		inode_add_lru(mapping->host);
+ 	spin_unlock(&mapping->host->i_lock);
+ 
++	/* Finish node retirement while the caller still owns the folio and its
++	 * memcg charge. End RCU before the filesystem callback and ref drop.
++	 */
++	valid_folios_del_finish(&delete_ctx);
+ 	filemap_free_folio(mapping, folio);
+ }
+ 

@@ -8,7 +8,7 @@ if [[ ${1:-} == --help ]]; then
     echo 'Environment: CLUSTERS="17 20 24" CGROUP_PCT=60 RUNTIME=1200 WARMUP=45'
     echo "             REPETITIONS=1 TEST_MEMORY=true MEMORY_INTERVAL=5 MEMORY_POLL=auto"
     echo "             WSS_CSV=PATH MAX_CGROUP_BYTES=12884901888 PAUSE_SECONDS=10"
-    echo "Each cluster/block: L F F L F L L F; no_perf, policy-only, generation G."
+    echo "Each cluster/block: L F F L F L L F; no_perf, policy-only, generation B."
     echo "Fetches missing traces from REMOTE_HOST like the a_total runner: one cluster at a"
     echo "time; the previous cluster's traces are deleted before fetching the next."
     echo "             REMOTE_HOST=root@10.26.43.163 REMOTE_TRACE_DIR=/data/czf_test/cache_ext/caches/twitter"

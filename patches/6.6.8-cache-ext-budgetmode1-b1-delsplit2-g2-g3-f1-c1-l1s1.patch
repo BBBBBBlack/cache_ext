@@ -1,0 +1,474 @@
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -64,7 +64,11 @@
+   X(deferred_clean_pages) \
+   X(deferred_revisit_still_dirty_pages) \
+   X(forced_scanned) \
+-  X(forced_pages)
++  X(forced_pages) \
++  X(forced_first_scanned) \
++  X(retry_calls) \
++  X(retry_requested) \
++  X(retry_pages)
+ 
+ enum cache_ext_reclaim_stat_item {
+ #define CACHE_EXT_RECLAIM_ENUM(name) CACHE_EXT_RECLAIM_##name,
+@@ -346,6 +350,14 @@
+    */
+   u8 backend;		/* CACHE_EXT_BACKEND_NODE or _LRUVEC, from the last attach */
+   u8 id_bitmap;		/* lruvec backend: list ids handed out in this attach */
++  /* cache_ext L1 forced-walk list order (scripts/L1_SHORTFALL_PROPOSAL.en.md
++   * §3.2). order_task is the attaching task while ops->init runs, NULL
++   * otherwise; that task may set the order once per attach. Written under
++   * lock; the forced walk reads forced_order with READ_ONCE.
++   */
++  struct task_struct* order_task;
++  bool order_called;
++  u32 forced_order;	/* all list ids, 4 bits each, first in the low bits; 0 = none */
+ };
+ 
+ void cache_ext_ds_registry_init(struct cache_ext_ds_registry* registry);
+@@ -357,6 +369,8 @@
+ unsigned long cache_ext_ds_registry_write_lock(struct folio* folio);
+ void cache_ext_ds_registry_write_unlock(struct folio* folio, unsigned long flags);
+ void cache_ext_ds_registry_del_all(struct mem_cgroup* memcg);
++void cache_ext_ds_registry_open_init(struct mem_cgroup* memcg);
++void cache_ext_ds_registry_end_init(struct mem_cgroup* memcg);
+ struct cache_ext_list* cache_ext_ds_registry_new_list(struct mem_cgroup* memcg);
+ struct cache_ext_list*
+ cache_ext_ds_registry_get(struct cache_ext_ds_registry* registry, u64 list_ptr);
+@@ -407,12 +421,14 @@
+                                    struct scan_control* sc);
+ unsigned long cache_ext_lruvec_fallback(struct lruvec* lruvec, unsigned long nr_to_scan,
+                                         unsigned long goal, struct scan_control* sc,
+-                                        unsigned long* nr_scanned);
++                                        unsigned long* nr_scanned, bool cap);
+ bool cache_ext_folio_mark_reclaim_deferred(struct folio* folio);
+ 
+ /* Kfunc backends, called from mm/cache_ext_ds.c after the backend check. */
+ bool cache_ext_folio_on_lruvec_backend(struct folio* folio);
+ u64 cache_ext_l1_new_list(struct cache_ext_ds_registry* reg);
++int cache_ext_l1_forced_order(struct cache_ext_ds_registry* reg, const u64* lists,
++                              u32 n, u32* order);
+ int cache_ext_l1_admit(struct folio* folio, u64 handle, bool cold, bool check_gen,
+                        u64 generation, s64 m0, s64 m1);
+ int cache_ext_l1_iterate(struct mem_cgroup* memcg, u64 list, void* iter_fn,
+--- a/mm/cache_ext.c
++++ b/mm/cache_ext.c
+@@ -212,7 +212,10 @@
+   pr_info("cache_ext: Calling init (backend %u)\n", backend);
+   if (ops->init)
+   {
++    /* L1: init may set the forced-walk list order, once, from this task. */
++    cache_ext_ds_registry_open_init(memcg);
+     ret = ops->init(memcg);
++    cache_ext_ds_registry_end_init(memcg);
+     if (ret)
+     {
+       pr_err("cache_ext: init failed with error code: %d\n",
+--- a/mm/cache_ext_ds.c
++++ b/mm/cache_ext_ds.c
+@@ -9,6 +9,7 @@
+ #include <linux/list.h>
+ #include <linux/limits.h>
+ #include <linux/memcontrol.h>
++#include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/sort.h>
+ #include <linux/spinlock.h>
+@@ -1551,6 +1552,9 @@
+   RCU_INIT_POINTER(registry->ghost_fifo, NULL);
+   registry->backend = CACHE_EXT_BACKEND_NODE;
+   registry->id_bitmap = 0;
++  registry->order_task = NULL;
++  registry->order_called = false;
++  registry->forced_order = 0;
+ }
+ 
+ /* Never recycle a generation within a boot, including failed attachments.
+@@ -1583,6 +1587,10 @@
+   /* L1: the backend is chosen per attach; ids are handed out per attach. */
+   WRITE_ONCE(registry->backend, (u8)backend);
+   WRITE_ONCE(registry->id_bitmap, 0);
++  /* L1 forced-walk order: none until this attach's init sets it. */
++  registry->order_task = NULL;
++  registry->order_called = false;
++  WRITE_ONCE(registry->forced_order, 0);
+ out:
+   write_unlock_irqrestore(&registry->lock, flags);
+   return ret;
+@@ -1714,6 +1722,8 @@
+   registry->closing = true;
+   WRITE_ONCE(registry->generation, 0);
+   WRITE_ONCE(registry->id_bitmap, 0);
++  registry->order_task = NULL;
++  WRITE_ONCE(registry->forced_order, 0);
+   ghost = rcu_dereference_protected(registry->ghost_fifo, 1);
+   RCU_INIT_POINTER(registry->ghost_fifo, NULL);
+   hash_for_each_safe(registry->ds_hash, bkt, tmp, cur_list, h_node)
+@@ -1751,6 +1761,30 @@
+   cache_ext_ghost_fifo_retire(ghost);
+ }
+ 
++/* cache_ext L1: the window in which the policy's init may set the forced-walk
++ * list order (bpf_cache_ext_list_set_forced_order). bpf_cache_ext_reg() opens
++ * it right before ops->init and closes it right after, in the attaching task.
++ */
++void cache_ext_ds_registry_open_init(struct mem_cgroup* memcg)
++{
++  struct cache_ext_ds_registry* registry = cache_ext_ds_registry_from_memcg(memcg);
++  unsigned long flags;
++
++  write_lock_irqsave(&registry->lock, flags);
++  registry->order_task = current;
++  write_unlock_irqrestore(&registry->lock, flags);
++}
++
++void cache_ext_ds_registry_end_init(struct mem_cgroup* memcg)
++{
++  struct cache_ext_ds_registry* registry = cache_ext_ds_registry_from_memcg(memcg);
++  unsigned long flags;
++
++  write_lock_irqsave(&registry->lock, flags);
++  registry->order_task = NULL;
++  write_unlock_irqrestore(&registry->lock, flags);
++}
++
+ // BPF API
+ 
+ __bpf_kfunc u64 bpf_cache_ext_ds_registry_new_list(struct mem_cgroup* memcg)
+@@ -1781,10 +1815,73 @@
+   return bpf_cache_ext_ds_registry_new_list(memcg);
+ }
+ 
++/*
++ * cache_ext L1: the list order of the capped forced walk
++ * (cache_ext_lruvec_fallback, shortfall modes 1 and 2) for this attach.
++ * @lists names list handles; lists[0] is taken from first, and lists not
++ * named follow in id order. Only from the policy's init (the attaching task
++ * while ops->init runs: -EPERM otherwise) and only once per attach
++ * (-EALREADY): the first call closes the window, whether or not it succeeds.
++ *
++ * The two backends hand out different handles: lruvec handles are
++ * CE_HANDLE(generation, id), node handles are struct cache_ext_list
++ * addresses. Each is checked in its own backend's way. The node backend has
++ * no forced walk, so nothing is stored there.
++ */
++__bpf_kfunc int bpf_cache_ext_list_set_forced_order(struct mem_cgroup* memcg,
++                                                    const u64* lists, u32 lists__sz)
++{
++  struct cache_ext_ds_registry* registry;
++  u32 n = lists__sz / sizeof(u64), order = 0, i, j;
++  unsigned long flags;
++  int err = 0, ret;
++  bool lruvec;
++
++  if (!memcg || !lists)
++    return -EINVAL;
++  registry = cache_ext_ds_registry_from_memcg(memcg);
++  lruvec = READ_ONCE(registry->backend) == CACHE_EXT_BACKEND_LRUVEC;
++
++  /* Check before taking the lock for writing: the node lookup takes it for
++   * reading. During init only the attaching task creates lists.
++   */
++  if (lists__sz % sizeof(u64) || !n || n > CE_NR_LISTS - 1)
++    err = -EINVAL;
++  for (i = 1; !err && i < n; i++)
++    for (j = 0; j < i; j++)
++      if (lists[j] == lists[i])
++        err = -EINVAL;
++  if (!err && lruvec)
++    err = cache_ext_l1_forced_order(registry, lists, n, &order);
++  for (i = 0; !err && !lruvec && i < n; i++)
++    if (!cache_ext_ds_registry_get(registry, lists[i]))
++      err = -ENOENT;
++
++  write_lock_irqsave(&registry->lock, flags);
++  if (registry->order_task != current)
++  {
++    ret = -EPERM;
++  }
++  else if (registry->order_called)
++  {
++    ret = -EALREADY;
++  }
++  else
++  {
++    registry->order_called = true;
++    ret = err;
++    if (!err && lruvec)
++      WRITE_ONCE(registry->forced_order, order);
++  }
++  write_unlock_irqrestore(&registry->lock, flags);
++  return ret;
++}
++
+ BTF_SET8_START(cache_ext_registry_ops)
+ BTF_ID_FLAGS(func, bpf_cache_ext_ds_registry_new_list)
+ BTF_ID_FLAGS(func, bpf_cache_ext_policy_generation)
+ BTF_ID_FLAGS(func, bpf_cache_ext_ds_registry_new_list_from_folio)
++BTF_ID_FLAGS(func, bpf_cache_ext_list_set_forced_order)
+ BTF_SET8_END(cache_ext_registry_ops)
+ 
+ static const struct btf_kfunc_id_set cache_ext_kfunc_set_registry_ops = {
+--- a/mm/cache_ext_lruvec.c
++++ b/mm/cache_ext_lruvec.c
+@@ -106,6 +106,37 @@
+ 	return handle == CACHE_EXT_ITERATE_SELF ? (int)self : ce_handle_id(reg, handle);
+ }
+ 
++/* Every id 1..CE_NR_LISTS-1 fits in 4 bits of a u32. */
++static_assert(CE_NR_LISTS <= 8);
++
++/* bpf_cache_ext_list_set_forced_order() on the lruvec backend: every handle
++ * is one of this attach's lists. *order holds all ids, 4 bits each, the first
++ * to take from in the low bits: the named ones in the given order, then the
++ * rest by id. The caller rejects n == 0, n >= CE_NR_LISTS and repeats.
++ */
++int cache_ext_l1_forced_order(struct cache_ext_ds_registry *reg, const u64 *lists,
++			      u32 n, u32 *order)
++{
++	unsigned int named = 0, step = 0, id;
++	u32 i, out = 0;
++
++	for (i = 0; i < n; i++) {
++		int got = ce_handle_id(reg, lists[i]);
++
++		if (got < 0)
++			return got;
++		if (named & BIT(got))
++			return -EINVAL;
++		named |= BIT(got);
++		out |= (u32)got << (4 * step++);
++	}
++	for (id = 1; id < CE_NR_LISTS; id++)
++		if (!(named & BIT(id)))
++			out |= (u32)id << (4 * step++);
++	*order = out;
++	return 0;
++}
++
+ u64 cache_ext_l1_new_list(struct cache_ext_ds_registry *reg)
+ {
+ 	unsigned long flags;
+@@ -729,6 +760,11 @@
+  * scanned or @goal reclaimed. Runs with or without a published policy
+  * (between unpublish and the end of the drain, too).
+  *
++ * With @cap (shortfall modes 1 and 2) a batch takes at most what is still
++ * missing, and if the policy set a list order at init, the lists are taken
++ * from strictly in that order instead of in proportion to their size
++ * (scripts/L1_SHORTFALL_PROPOSAL.en.md §3).
++ *
+  * A visit costs lock time even if the zone/CMA filter rejects the folio.
+  * Limit visits per lock hold separately from chargeable scans. Snapshot
+  * per-list visit budgets on the first pass so even an all-skipped list
+@@ -737,11 +773,14 @@
+  */
+ unsigned long cache_ext_lruvec_fallback(struct lruvec *lruvec, unsigned long nr_to_scan,
+ 					unsigned long goal, struct scan_control *sc,
+-					unsigned long *nr_scanned)
++					unsigned long *nr_scanned, bool cap)
+ {
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+ 	struct cache_ext_reclaim_stats stats = {};
+-	unsigned long scanned = 0, reclaimed = 0;
++	unsigned long scanned = 0, reclaimed = 0, first_scanned = 0;
++	/* Set once at init and cleared at detach, so one read per call. */
++	u32 order = cap && memcg ?
++		READ_ONCE(cache_ext_ds_registry_from_memcg(memcg)->forced_order) : 0;
+ 	unsigned long left[CE_NR_LISTS];
+ 	bool first = true;
+ 	LIST_HEAD(isolated);
+@@ -755,8 +794,10 @@
+ 					    SWAP_CLUSTER_MAX);
+ 		unsigned long total = 0, done = 0, taken = sink.nr_taken;
+ 		struct reclaim_stat rstat = {};
+-		unsigned int id, visited = 0;
++		unsigned int id, step, visited = 0;
+ 
++		if (cap)
++			batch = min(batch, goal - reclaimed);	/* > 0: loop condition */
+ 		spin_lock_irq(&lruvec->lru_lock);
+ 		for (id = 1; id < CE_NR_LISTS; id++) {
+ 			unsigned long n = lruvec->ce.nr_pages[id];
+@@ -765,12 +806,21 @@
+ 			total += left[id];
+ 		}
+ 		first = false;
+-		for (id = 1; id < CE_NR_LISTS && total && done < batch &&
+-		     visited < SWAP_CLUSTER_MAX; id++) {
+-			struct list_head *head = &lruvec->ce.lists[id];
+-			unsigned long want = DIV_ROUND_UP(batch * left[id], total);
++		for (step = 0; step < CE_NR_LISTS - 1 && total && done < batch &&
++		     visited < SWAP_CLUSTER_MAX; step++) {
++			struct list_head *head;
++			unsigned long want;
+ 			LIST_HEAD(aside);
+ 
++			/* No order: ids 1.. in proportion to size. Policy order: in
++			 * that order, each list as far as the batch reaches.
++			 */
++			id = order ? (order >> (4 * step)) & 0xf : step + 1;
++			if (unlikely(!id || id >= CE_NR_LISTS))
++				break;
++			head = &lruvec->ce.lists[id];
++			want = order ? batch - done : DIV_ROUND_UP(batch * left[id], total);
++
+ 			while (want && left[id] && done < batch &&
+ 			       visited < SWAP_CLUSTER_MAX && !list_empty(head)) {
+ 				struct folio *folio = lru_to_folio(head);
+@@ -788,6 +838,8 @@
+ 				list_move(&folio->lru, &aside);
+ 			}
+ 			list_splice(&aside, head);
++			if (order && !step)
++				first_scanned += done;	/* this batch, first list */
+ 		}
+ 		spin_unlock_irq(&lruvec->lru_lock);
+ 		if (!visited)
+@@ -808,6 +860,9 @@
+ 				 CACHE_EXT_RECLAIM_forced_scanned]);
+ 		atomic64_add(reclaimed, &memcg->cache_ext_reclaim_stats[
+ 				 CACHE_EXT_RECLAIM_forced_pages]);
++		if (first_scanned)
++			atomic64_add(first_scanned, &memcg->cache_ext_reclaim_stats[
++					 CACHE_EXT_RECLAIM_forced_first_scanned]);
+ 	}
+ 	return reclaimed;
+ }
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -6969,11 +6969,14 @@
+ static noinline unsigned long cache_ext_isolate_and_reclaim(struct lruvec* lruvec,
+                                                             unsigned long nr_to_evict,
+                                                             struct scan_control* sc,
+-                                                            bool* active)
++                                                            bool* active,
++                                                            unsigned long* returned)
+ {
+ 	struct mem_cgroup* memcg = lruvec_memcg(lruvec);
+ 	struct cache_ext_ops* pcext_ops;
+ 	int cache_ext_idx;
++
++	*returned = 0;	/* pages the policy returned (lruvec backend) */
+ 	/* Avoid SRCU work in native-LRU reclaim when no cache_ext policy is
+ 	 * published. The pointer is rechecked after entering the read section.
+ 	 */
+@@ -6999,6 +7002,7 @@
+                                                   pcext_ops, &stats, sc);
+     stats.count[CACHE_EXT_RECLAIM_calls] = 1;
+     stats.count[CACHE_EXT_RECLAIM_reclaimed_pages] = reclaimed;
++    *returned = stats.count[CACHE_EXT_RECLAIM_returned_pages];
+     for (int i = 0; i < CACHE_EXT_RECLAIM_NR_STATS; i++)
+       if (stats.count[i])
+         atomic64_add(stats.count[i], &memcg->cache_ext_reclaim_stats[i]);
+@@ -7035,13 +7039,48 @@
+ MODULE_PARM_DESC(cache_ext_budget_mode,
+                  "cache_ext inactive-file budget: 0 legacy, 1 deduct, 2 deduct with batch floor");
+ 
++/*
++ * cache_ext L1 reclaim shortfall (scripts/L1_SHORTFALL_PROPOSAL.en.md), lruvec
++ * backend only. 0: legacy. 1: the forced walk takes at most what is still
++ * missing, from the lists in the policy's order. 2: as 1, after asking the
++ * policy once more for the picks reclaim kept. Other values mean 0.
++ * /sys/module/vmscan/parameters/cache_ext_shortfall_mode.
++ */
++static int cache_ext_shortfall_mode __read_mostly;
++module_param(cache_ext_shortfall_mode, int, 0644);
++MODULE_PARM_DESC(cache_ext_shortfall_mode,
++                 "cache_ext lruvec backend shortfall: 0 legacy, 1 cap forced walk, 2 ask policy again then cap");
++
++/* Shortfall mode 2: one more policy call for the picks reclaim kept, inside
++ * the same inactive-file budget. It is also counted in the per-call counters
++ * (calls, requested_pages, ...); retry_* tell it apart.
++ */
++static unsigned long cache_ext_retry(struct lruvec* lruvec, struct scan_control* sc,
++                                     unsigned long* budget, int budget_mode,
++                                     unsigned long request)
++{
++  struct mem_cgroup* memcg = lruvec_memcg(lruvec);
++  unsigned long reclaimed, returned;
++  bool active;
++
++  reclaimed = cache_ext_isolate_and_reclaim(lruvec, request, sc, &active, &returned);
++  if (!active)
++    return 0;
++  if (budget_mode == 1 || budget_mode == 2)
++    *budget -= min(*budget, reclaimed);
++  atomic64_inc(&memcg->cache_ext_reclaim_stats[CACHE_EXT_RECLAIM_retry_calls]);
++  atomic64_add(request, &memcg->cache_ext_reclaim_stats[CACHE_EXT_RECLAIM_retry_requested]);
++  atomic64_add(reclaimed, &memcg->cache_ext_reclaim_stats[CACHE_EXT_RECLAIM_retry_pages]);
++  return reclaimed;
++}
++
+ /* The policy already consumed its mode-dependent share. Split only the
+  * remaining scan credits, using the same zone range for both counts.
+  */
+ static unsigned long cache_ext_l1_fallback_budget(struct lruvec* lruvec,
+                                                    struct scan_control* sc,
+                                                    unsigned long* budget,
+-                                                   unsigned long goal)
++                                                   unsigned long goal, bool cap)
+ {
+   unsigned long managed = ce_managed_through(&lruvec->ce, sc->reclaim_idx);
+   unsigned long total, share, reclaimed, scanned;
+@@ -7055,7 +7094,7 @@
+   if (!share)
+     return 0;
+ 
+-  reclaimed = cache_ext_lruvec_fallback(lruvec, share, goal, sc, &scanned);
++  reclaimed = cache_ext_lruvec_fallback(lruvec, share, goal, sc, &scanned, cap);
+   /* Refund unspent credits only while short. A scanned folio that
+    * shrink_folio_list kept still consumed its scan credit.
+    */
+@@ -7110,6 +7149,8 @@
+   unsigned long cache_ext_reclaimed;
+   bool cache_ext_active;
+   int budget_mode = READ_ONCE(cache_ext_budget_mode);
++  int shortfall_mode = READ_ONCE(cache_ext_shortfall_mode);
++  unsigned long cache_ext_returned;
+ 
+   if (sc->nr_reclaimed >= sc->nr_to_reclaim)
+     remaining_to_reclaim = 0;
+@@ -7121,7 +7162,7 @@
+     cache_ext_target = min(remaining_to_reclaim, SWAP_CLUSTER_MAX);
+   cache_ext_reclaimed =
+       cache_ext_isolate_and_reclaim(lruvec, cache_ext_target, sc,
+-                                    &cache_ext_active);
++                                    &cache_ext_active, &cache_ext_returned);
+   if (cache_ext_active)
+   {
+     /*
+@@ -7139,6 +7180,21 @@
+     if (budget_mode == 1 || budget_mode == 2)
+       nr[LRU_INACTIVE_FILE] -= min(nr[LRU_INACTIVE_FILE], cache_ext_reclaimed);
+ 
++    /*
++     * cache_ext L1, shortfall mode 2: the policy returned every page asked
++     * but reclaim kept some (mostly dirty). Ask the policy once more for
++     * that many, inside the same budget, before the forced walk.
++     */
++    if (shortfall_mode == 2 &&
++        cache_ext_memcg_backend(lruvec_memcg(lruvec)) == CACHE_EXT_BACKEND_LRUVEC &&
++        nr_reclaimed < nr_to_reclaim && nr[LRU_INACTIVE_FILE] &&
++        cache_ext_returned >= cache_ext_target &&
++        cache_ext_returned > cache_ext_reclaimed)
++      nr_reclaimed += cache_ext_retry(lruvec, sc, &nr[LRU_INACTIVE_FILE], budget_mode,
++                                      min3(nr_to_reclaim - nr_reclaimed,
++                                           nr[LRU_INACTIVE_FILE],
++                                           cache_ext_returned - cache_ext_reclaimed));
++
+     if (!proportional_reclaim && nr_reclaimed >= nr_to_reclaim)
+     {
+       pr_info_ratelimited("cache_ext reclaim OK: scan_budget=%lu target=%lu reclaimed=%lu => skip kernel scan\n",
+@@ -7170,7 +7226,8 @@
+   if (nr[LRU_INACTIVE_FILE] && nr_reclaimed < remaining_to_reclaim)
+     nr_reclaimed += cache_ext_l1_fallback_budget(lruvec, sc,
+                                                  &nr[LRU_INACTIVE_FILE],
+-                                                 remaining_to_reclaim - nr_reclaimed);
++                                                 remaining_to_reclaim - nr_reclaimed,
++                                                 shortfall_mode == 1 || shortfall_mode == 2);
+   /***********************************************************************/
+ 
+   while (nr[LRU_INACTIVE_ANON] || nr[LRU_ACTIVE_FILE] ||

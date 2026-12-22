@@ -1,5 +1,49 @@
+# Local environment and build products
+.env
+.env.*
+!.env.example
+/.aws/
+/.agents/
+/.codex/
+/dist/
+/fio/
 __pycache__/
-results/
+*.py[cod]
+.pytest_cache/
+/blocks/.native_build/
+*.o
+*.so
+*.so.*
+*.out
+*.skel.h
+
+# Machine-specific installs and symbols. Keep the small source snapshots.
+/backups/*
+!/backups/source_snapshots/
+
+# Build scripts read these manifests even on a machine with no prior runs.
+/results/*
+!/results/analysis/
+/results/analysis/*
+!/results/analysis/hotspot_b1_20261113/
+!/results/analysis/delete_split_b1_20261114/
+!/results/analysis/batch_delete_split_v3_20261115/
+!/results/analysis/ghost_g2_splitv2_20261115/
+!/results/analysis/ghost_g3_splitv2_g2/
+!/results/analysis/reclaim_ref_transfer_f1/
+!/results/analysis/reclaim_batch_lru_f2/
+!/results/analysis/reclaim_lru_lock_cap/
+!/results/analysis/native_shadow_ghost_c1/
+!/results/analysis/lruvec_l1/
+!/results/analysis/lruvec_l1s1/
+!/results/analysis/lruvec_l1s1nf/
+/results/analysis/*/*
+!/results/analysis/hotspot_b1_20261113/manifest.json
+!/results/analysis/*/validation.json
+!/results/analysis/*/record.json
+
+# Experiment output
 figures/
 logs/
-.log
+*.log
+perf.data*

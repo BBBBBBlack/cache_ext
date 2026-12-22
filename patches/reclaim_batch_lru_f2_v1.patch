@@ -1,0 +1,94 @@
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -6725,7 +6725,8 @@
+  * Success transfers that existing reference to the native reclaim list;
+  * failure leaves it with the caller for a full node_unpin().
+  */
+-static bool cache_ext_isolate_pinned_folio(struct folio* folio)
++static bool cache_ext_isolate_pinned_folio(struct folio* folio,
++                                         struct lruvec **locked_lruvec)
+ {
+   struct lruvec* lruvec;
+   enum lru_list lru;
+@@ -6743,7 +6744,12 @@
+     return false;
+   }
+ 
+-  lruvec = folio_lruvec_lock_irq(folio);
++  /* PG_lru ownership blocks memcg charge migration before the matching
++   * test. Never infer this binding from the policy's registry or a prior
++   * candidate. Relock drops the old lock before acquiring a different one.
++   */
++  lruvec = folio_lruvec_relock_irq(folio, *locked_lruvec);
++  *locked_lruvec = lruvec;
+ 
+   // What list was this folio in? Find out from the page flags.
+   if (folio_test_anon(folio))
+@@ -6765,7 +6771,7 @@
+   list_del(&folio->lru);
+   long nr_pages = folio_nr_pages(folio);
+   update_lru_size(lruvec, lru, folio_zonenum(folio), -nr_pages);
+-  unlock_page_lruvec_irq(lruvec);
++  /* The batch caller unlocks before returning ANY candidate pin/ref. */
+   return true;
+ }
+ 
+@@ -6787,6 +6793,8 @@
+     long request_nr_to_evict_batch = min((long)32, request_nr_to_evict);
+     unsigned long batch_taken_pages = 0;
+     unsigned long batch_file_taken_pages = 0;
++    struct lruvec *locked_lruvec = NULL;
++    unsigned long isolated_mask = 0;
+ 
+     memset(&ctx, 0, sizeof(ctx));
+     ctx.request_nr_folios_to_evict = request_nr_to_evict_batch;
+@@ -6842,28 +6850,42 @@
+       {
+         pr_debug("cache_ext: Invalid pinned node/folio pair: node=%p folio=%p trusted=%p!\n",
+                  pinned_node, untrusted_folio_ptr, trusted_folio_ptr);
+-        cache_ext_list_node_unpin(pinned_node);
+         continue;
+       }
+       nr_pages = folio_nr_pages(trusted_folio_ptr);
+       stats->count[CACHE_EXT_RECLAIM_returned_pages] += nr_pages;
+-      if (!cache_ext_isolate_pinned_folio(trusted_folio_ptr))
++      if (!cache_ext_isolate_pinned_folio(trusted_folio_ptr, &locked_lruvec))
+       {
+         pr_debug("cache_ext: Failed to isolate folio: %p\n", trusted_folio_ptr);
+-        cache_ext_list_node_unpin(pinned_node);
+         continue;
+       }
+-      /* PG_lru ownership and LRU removal succeeded. Hand the candidate's
+-       * existing folio ref to reclaim; return only its node pin. All pins,
+-       * including duplicate/failed candidates, are drained before shrink.
++      /* At most 32 slots: retain ownership in ctx and one word of status.
++       * Failed/duplicate pins must also wait until the LRU lock is dropped.
+        */
+-      cache_ext_list_node_unpin_for_reclaim(pinned_node);
++      isolated_mask |= 1UL << i;
+       batch_taken_pages += nr_pages;
+       if (folio_is_file_lru(trusted_folio_ptr))
+         batch_file_taken_pages += nr_pages;
+       stats->count[CACHE_EXT_RECLAIM_submitted_folios]++;
+       stats->count[CACHE_EXT_RECLAIM_submitted_pages] += nr_pages;
+       list_add(&trusted_folio_ptr->lru, &free_folios);
++    }
++    if (locked_lruvec)
++      unlock_page_lruvec_irq(locked_lruvec);
++    /* folio_put/final node release must not run under an LRU lock. Drain
++     * every helper-produced pin before reclaim's reference-freeze checks.
++     * A successful slot transfers its F1 folio ref; all other slots put it.
++     */
++    for (int i = 0; i < ctx.nr_folios_to_evict; i++)
++    {
++      struct cache_ext_list_node *node = ctx.nodes_to_evict[i];
++
++      if (!node)
++        continue;
++      if (isolated_mask & (1UL << i))
++        cache_ext_list_node_unpin_for_reclaim(node);
++      else
++        cache_ext_list_node_unpin(node);
+     }
+     nr_reclaimed_for_batch = reclaim_pages_with_stats(&free_folios, stats,
+                                                        sc, &total_reclaim_stat);

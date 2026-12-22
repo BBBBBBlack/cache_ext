@@ -1,0 +1,15 @@
+{
+  "base": "F1 + C1 + L1",
+  "release": "6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1r1",
+  "patches": {
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1r1.patch": "833c80930a695c8dc1ea1b139255793b3e8af93bc61e6584100acd99a65f67df"
+  },
+  "sources": {
+    "linux/include/linux/cache_ext.h": "5c25ca1db199c684aef747388e060c5a563f58bf248428f01588c1480dc4ea66",
+    "linux/include/linux/cache_ext_state.h": "a6f785241d7fed6eacad4c8cd24ce99fdf59de2da37dc5cfaf3927dd7c14dc9c",
+    "linux/include/linux/mm_inline.h": "c5b6ad865de7a1490a462a31676378a8aea14163321fd507250069cf5023f296",
+    "linux/mm/cache_ext_lruvec.c": "4a2aa44617a9b9b1e6d70500fba6521c3602b0b678f4aea5dd1ce4d6869fe398",
+    "linux/mm/internal.h": "ddf822339c0b175d220e9eeefdb38274847ae8075b2ed3982ea53260b1c3eba6",
+    "linux/mm/vmscan.c": "c6498406daf52c0dd2695c6c51c2c8b5f5a68e442050db5db728c8258d9c338c"
+  }
+}

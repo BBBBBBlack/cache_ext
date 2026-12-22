@@ -173,6 +173,7 @@ static __noinline void update_transition_state(struct transition_state* state, u
   if (disable_slot_after_write)
     enable_secondary_slot = false;
 
+  // 通知用户态迁移状态
   if (new_phase == PHASE_COMPLETE && current_phase != PHASE_COMPLETE)
     notify_migration_status(PHASE_COMPLETE, SCALE);
   else if (new_phase != current_phase || new_p != current_p)
@@ -194,12 +195,12 @@ struct dispatcher_ghost_entry
 
 struct dispatcher_ghost_window_stats
 {
-  u64 window_start_ns;
-  u32 sample_total;
-  u32 ghost_hits;
-  u32 ghost_hit_rate_bp;
-  u32 reserved;
-  struct bpf_spin_lock lock;
+  u64 window_start_ns;       // 当前窗口起点
+  u32 sample_total;          // 本窗口总样本数
+  u32 ghost_hits;            // 本窗口 ghost 命中数
+  u32 ghost_hit_rate_bp;     // 平滑后的命中率（万分比）
+  u32 reserved;              // 复用为"是否已初始化"标志位
+  struct bpf_spin_lock lock; // 多 CPU 并发回调互斥
 };
 
 struct

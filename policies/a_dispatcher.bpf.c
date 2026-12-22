@@ -20,6 +20,7 @@ struct
 
 static __always_inline void notify_migration_status(u32 phase)
 {
+  // 写入 ring buffer 通知用户态迁移完成
   struct migration_status_event* event =
       bpf_ringbuf_reserve(&migration_complete_events, sizeof(*event), 0);
   if (!event)
@@ -141,6 +142,7 @@ int trigger_pull(void* ctx)
     if (!handle)
     {
       WRITE_ONCE(active_slot_id, 2);
+      // 通过 ring buffer 通知用户态迁移完成
       notify_migration_status(PHASE_END);
       break;
     }
@@ -191,7 +193,7 @@ void BPF_STRUCT_OPS(_evict_folios, struct cache_ext_eviction_ctx* eviction_ctx,
     slot_evict_folios2(eviction_ctx_handle, memcg_handle);
 }
 
-void BPF_STRUCT_OPS(_folios_evicted, struct cache_ext_evicted_ctx *ectx)
+void BPF_STRUCT_OPS(_folios_evicted, struct cache_ext_evicted_ctx* ectx)
 {
   u64 ctx_handle = bpf_cache_ext_evicted_ctx_to_handle(ectx, secret);
 

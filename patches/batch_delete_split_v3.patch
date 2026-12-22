@@ -1,0 +1,86 @@
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -359,7 +359,14 @@
+ void delete_from_page_cache_batch(struct address_space *mapping,
+ 				  struct folio_batch *fbatch)
+ {
+-	int i;
++	/* Eviction callbacks finish before deletion starts. Reuse their scratch
++	 * space for pending retirement, without growing every cache_ext node.
++	 */
++	union {
++		struct cache_ext_evicted_ctx evicted;
++		struct cache_ext_delete_ctx delete[PAGEVEC_SIZE];
++	} cache_ext_ctx;
++	int i, nr_pending = 0;
+ 	bool cache_ext_active = false;
+ 
+ 	if (!folio_batch_count(fbatch))
+@@ -375,28 +382,29 @@
+ 	/* cache_ext: batch folios_evicted hook — one BPF call for the whole batch */
+ 	if (cache_ext_active) {
+ 		int cache_ext_idx = srcu_read_lock(&cache_ext_srcu);
+-		struct cache_ext_evicted_ctx ctx = { .nr_folios = 0 };
++		struct cache_ext_evicted_ctx *ctx = &cache_ext_ctx.evicted;
+ 		struct cache_ext_ops *batch_ops = NULL;
+ 		bool ops_uniform = true;
+ 
++		*ctx = (struct cache_ext_evicted_ctx) { };
+ 		for (i = 0; i < folio_batch_count(fbatch); i++) {
+ 			struct cache_ext_ops *ops = get_cache_ext_ops(folio_memcg(fbatch->folios[i]));
+ 			if (i == 0)
+ 				batch_ops = ops;
+ 			else if (ops != batch_ops)
+ 				ops_uniform = false;
+-			if (ctx.nr_folios < 32)
+-				ctx.folios[ctx.nr_folios++] = fbatch->folios[i];
++			if (ctx->nr_folios < 32)
++				ctx->folios[ctx->nr_folios++] = fbatch->folios[i];
+ 		}
+ 		if (ops_uniform && batch_ops && batch_ops->folios_evicted)
+-			batch_ops->folios_evicted(&ctx);
++			batch_ops->folios_evicted(ctx);
+ 		else if (!ops_uniform) {
+ 			for (i = 0; i < folio_batch_count(fbatch); i++) {
+ 				struct cache_ext_ops *ops = get_cache_ext_ops(folio_memcg(fbatch->folios[i]));
+ 				if (ops && ops->folios_evicted) {
+-					struct cache_ext_evicted_ctx single = { .nr_folios = 1 };
+-					single.folios[0] = fbatch->folios[i];
+-					ops->folios_evicted(&single);
++					*ctx = (struct cache_ext_evicted_ctx) { .nr_folios = 1 };
++					ctx->folios[0] = fbatch->folios[i];
++					ops->folios_evicted(ctx);
+ 				}
+ 			}
+ 		}
+@@ -409,8 +417,14 @@
+ 		struct folio *folio = fbatch->folios[i];
+ 		struct mem_cgroup *memcg = folio_memcg(folio);
+ 
+-		if (memcg && memcg->cache_ext_valid)
+-			valid_folios_del(folio);
++		if (memcg && memcg->cache_ext_valid) {
++			struct cache_ext_delete_ctx *ctx =
++				&cache_ext_ctx.delete[nr_pending];
++
++			valid_folios_del_begin(folio, ctx);
++			if (ctx->node)
++				nr_pending++;
++		}
+ 		trace_mm_filemap_delete_from_page_cache(folio);
+ 		filemap_unaccount_folio(mapping, folio);
+ 	}
+@@ -419,6 +433,13 @@
+ 	if (mapping_shrinkable(mapping))
+ 		inode_add_lru(mapping->host);
+ 	spin_unlock(&mapping->host->i_lock);
++
++	/* Successful begins retain nested RCU read locks. Drain ALL contexts
++	 * before any filesystem callback (which may sleep) or folio ref drop.
++	 * The locked, referenced batch keeps folios and their charges alive.
++	 */
++	for (i = 0; i < nr_pending; i++)
++		valid_folios_del_finish(&cache_ext_ctx.delete[i]);
+ 
+ 	for (i = 0; i < folio_batch_count(fbatch); i++)
+ 		filemap_free_folio(mapping, fbatch->folios[i]);

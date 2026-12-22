@@ -1,0 +1,2401 @@
+--- /dev/null
++++ b/include/linux/cache_ext_state.h
+@@ -0,0 +1,150 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CACHE_EXT_STATE_H
++#define _LINUX_CACHE_EXT_STATE_H
++
++/*
++ * cache_ext L1 (lruvec backend): the per-folio state word and the per-lruvec
++ * policy lists. Kept separate from <linux/cache_ext.h> so that mmzone.h and
++ * mm_inline.h can use it without pulling in the BPF-facing declarations.
++ *
++ * The word shares the folio's cache_ext_node field. Bit 0 tells the two
++ * apart: node pointers are 8-byte aligned, so a set bit 0 means a state word.
++ *
++ *   bit  0      format tag (1 = state word)
++ *   bits 1-3    home list id, 1..CE_NR_LISTS-1 (0 = not admitted)
++ *   bits 4-11   epoch: low 8 bits of the attach generation
++ *   bit  12     reclaim-deferred (kept dirty/writeback by reclaim)
++ *   bit  13     recent-deferred
++ *   bit  14     link at the cold end (list_add), consumed at link
++ *   bit  15     reserved
++ *   bits 16-39  metadata[0], signed 24-bit, saturating
++ *   bits 40-63  metadata[1], signed 24-bit, saturating
++ *
++ * Every update is a whole-word cmpxchg that gives up when the tag is clear,
++ * so no update can leave an untagged nonzero value that a node-backend reader
++ * would dereference. Clearing is WRITE_ONCE(word, 0) by code that owns the
++ * folio's LRU state (lru_lock held, or the folio is being freed).
++ *
++ * The lruvec backend needs a 64-bit unsigned long; attach refuses it otherwise.
++ */
++
++#include <linux/atomic.h>
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/bits.h>
++#include <linux/compiler.h>
++#include <linux/list.h>
++#include <linux/minmax.h>
++#include <linux/types.h>
++
++#define CE_NR_LISTS		8	/* id 0 = unmanaged; 1..7 usable */
++#define CE_ID_BITS		3	/* ilog2(CE_NR_LISTS) */
++
++#define CE_TAG			BIT(0)
++#define CE_ID_SHIFT		1
++#define CE_ID_MASK		GENMASK(CE_ID_SHIFT + CE_ID_BITS - 1, CE_ID_SHIFT)
++#define CE_EPOCH_MASK		GENMASK(11, 4)
++#define CE_RECLAIM_DEFERRED	BIT(12)
++#define CE_RECENT_DEFERRED	BIT(13)
++#define CE_INSERT_COLD		BIT(14)
++/* bit 15 reserved */
++#define CE_META_BITS		24
++#define CE_META_SHIFT(i)	(16 + CE_META_BITS * (i))	/* i = 0, 1 */
++#define CE_META_FIELD		GENMASK_ULL(CE_META_BITS - 1, 0)
++#define CE_META_MAX		((s64)((1LL << (CE_META_BITS - 1)) - 1))
++#define CE_META_MIN		((s64)(-(1LL << (CE_META_BITS - 1))))
++
++static_assert(CE_NR_LISTS == 1 << CE_ID_BITS);
++static_assert(CE_ID_MASK == GENMASK(3, 1));
++static_assert(CE_META_SHIFT(1) + CE_META_BITS == 64);
++
++/*
++ * Policy lists of one lruvec. head = hot end, tail = cold end, as the native
++ * LRU lists. Pages are linked through folio->lru and counted as
++ * LRU_INACTIVE_FILE in the lruvec and zone sizes. All fields are written under
++ * lruvec->lru_lock; nr_pages is also read without it as an estimate.
++ */
++struct cache_ext_lruvec {
++	struct list_head	lists[CE_NR_LISTS];	/* [0] unused */
++	unsigned long		nr_pages[CE_NR_LISTS];
++	bool			enabled;		/* links allowed */
++	u8			epoch;			/* generation & 0xff */
++};
++
++static inline void cache_ext_lruvec_init(struct cache_ext_lruvec *ce)
++{
++	int i;
++
++	for (i = 0; i < CE_NR_LISTS; i++)
++		INIT_LIST_HEAD(&ce->lists[i]);
++}
++
++/* Pages on the policy lists; unlocked estimate. */
++static inline unsigned long cache_ext_lruvec_managed(const struct cache_ext_lruvec *ce)
++{
++	unsigned long sum = 0;
++	int i;
++
++	for (i = 1; i < CE_NR_LISTS; i++)
++		sum += READ_ONCE(ce->nr_pages[i]);
++	return sum;
++}
++
++/* Home list id of a state word; 0 for 0, a node pointer, or an unadmitted word. */
++static inline unsigned int ce_home(unsigned long w)
++{
++	return (w & CE_TAG) ? FIELD_GET(CE_ID_MASK, w) : 0;
++}
++
++static inline unsigned int ce_epoch(unsigned long w)
++{
++	return FIELD_GET(CE_EPOCH_MASK, w);
++}
++
++static inline s64 ce_meta(unsigned long w, int i)
++{
++	return sign_extend64(((u64)w >> CE_META_SHIFT(i)) & CE_META_FIELD,
++			     CE_META_BITS - 1);
++}
++
++static inline s64 ce_meta_clamp(s64 v)
++{
++	return clamp_t(s64, v, CE_META_MIN, CE_META_MAX);
++}
++
++/* Replace metadata[i] in @w with @v, saturated to 24 bits. */
++static inline unsigned long ce_meta_put(unsigned long w, int i, s64 v)
++{
++	u64 field = CE_META_FIELD << CE_META_SHIFT(i);
++
++	return (unsigned long)(((u64)w & ~field) |
++			       (((u64)ce_meta_clamp(v) & CE_META_FIELD) << CE_META_SHIFT(i)));
++}
++
++/*
++ * Set or clear bits in a tagged word. Both give up and return the word as it
++ * was when the tag is clear (0 or a node pointer). They return the old value.
++ */
++static inline unsigned long ce_word_or(unsigned long *wp, unsigned long bits)
++{
++	unsigned long old = READ_ONCE(*wp);
++
++	do {
++		if (!(old & CE_TAG) || (old & bits) == bits)
++			return old;
++	} while (!try_cmpxchg(wp, &old, old | bits));
++	return old;
++}
++
++static inline unsigned long ce_word_andnot(unsigned long *wp, unsigned long bits)
++{
++	unsigned long old = READ_ONCE(*wp);
++
++	do {
++		if (!(old & CE_TAG) || !(old & bits))
++			return old;
++	} while (!try_cmpxchg(wp, &old, old & ~bits));
++	return old;
++}
++
++#endif /* _LINUX_CACHE_EXT_STATE_H */
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -12,6 +12,9 @@
+ #include <linux/spinlock.h>
+ #include <linux/atomic.h>
+ #include <linux/srcu.h>
++#include <linux/mm_types.h>
++#include <linux/percpu-defs.h>
++#include <linux/cache_ext_state.h>
+ // #include <linux/bpf.h>
+ 
+ typedef u64 (*bpf_callback_t)(u64, u64, u64, u64, u64);
+@@ -59,7 +62,9 @@
+   X(deferred_marked_pages) \
+   X(deferred_still_dirty_pages) \
+   X(deferred_clean_pages) \
+-  X(deferred_revisit_still_dirty_pages)
++  X(deferred_revisit_still_dirty_pages) \
++  X(forced_scanned) \
++  X(forced_pages)
+ 
+ enum cache_ext_reclaim_stat_item {
+ #define CACHE_EXT_RECLAIM_ENUM(name) CACHE_EXT_RECLAIM_##name,
+@@ -336,10 +341,16 @@
+   bool closing;
+   /* Optional FIFO history, lifetime guarded by RCU, mutations by its own lock. */
+   struct cache_ext_ghost_fifo __rcu *ghost_fifo;
++  /* cache_ext L1. Written under lock at attach and in new_list; READ_ONCE
++   * readers. backend stays set after detach.
++   */
++  u8 backend;		/* CACHE_EXT_BACKEND_NODE or _LRUVEC, from the last attach */
++  u8 id_bitmap;		/* lruvec backend: list ids handed out in this attach */
+ };
+ 
+ void cache_ext_ds_registry_init(struct cache_ext_ds_registry* registry);
+-int cache_ext_ds_registry_begin_generation(struct mem_cgroup* memcg);
++int cache_ext_ds_registry_begin_generation(struct mem_cgroup* memcg,
++                                           unsigned int backend);
+ void cache_ext_ds_registry_close(struct mem_cgroup* memcg);
+ unsigned long cache_ext_ds_registry_read_lock(struct folio* folio);
+ void cache_ext_ds_registry_read_unlock(struct folio* folio, unsigned long flags);
+@@ -353,4 +364,65 @@
+ cache_ext_ds_registry_from_folio(struct folio* folio);
+ struct cache_ext_ds_registry*
+ cache_ext_ds_registry_from_memcg(struct mem_cgroup* memcg);
++
++/******************************************************************************
++ * cache_ext L1: policy lists in struct lruvec (backend 1) ********************
++ *****************************************************************************/
++
++enum {
++  CACHE_EXT_BACKEND_NODE = 0,
++  CACHE_EXT_BACKEND_LRUVEC = 1,
++};
++
++/* A list handle on the lruvec backend: attach generation and list id. */
++#define CE_HANDLE(gen, id) (((u64)(gen) << CE_ID_BITS) | (id))
++
++/* Every node-backend reader of the shared field goes through this: a state
++ * word reads as "no node". Lruvec-backend readers treat an untagged nonzero
++ * value as a node that is not theirs.
++ */
++static inline struct cache_ext_list_node* cache_ext_folio_node(struct folio* folio)
++{
++  unsigned long w = READ_ONCE(folio->cache_ext_state);
++
++  return (w & CE_TAG) ? NULL : (struct cache_ext_list_node*)w;
++}
++
++struct lruvec;
++struct scan_control;
++struct cache_ext_ops;
++struct cache_ext_iterate_opts;
++
++/* The folio whose folio_added hook runs on this CPU (admission is allowed
++ * only there). Set with preemption disabled around the hook.
++ */
++DECLARE_PER_CPU(struct folio*, cache_ext_l1_adding);
++
++int cache_ext_lruvec_prepare(struct mem_cgroup* memcg, u64 generation);
++void cache_ext_lruvec_enable(struct mem_cgroup* memcg);
++void cache_ext_lruvec_drain(struct mem_cgroup* memcg);
++unsigned long cache_ext_l1_reclaim(struct lruvec* lruvec, unsigned long request,
++                                   struct cache_ext_ops* ops,
++                                   struct cache_ext_reclaim_stats* stats,
++                                   struct scan_control* sc);
++unsigned long cache_ext_lruvec_fallback(struct lruvec* lruvec, unsigned long nr_to_scan,
++                                        unsigned long goal, int reclaim_idx,
++                                        struct scan_control* sc);
++bool cache_ext_folio_mark_reclaim_deferred(struct folio* folio);
++
++/* Kfunc backends, called from mm/cache_ext_ds.c after the backend check. */
++bool cache_ext_folio_on_lruvec_backend(struct folio* folio);
++u64 cache_ext_l1_new_list(struct cache_ext_ds_registry* reg);
++int cache_ext_l1_admit(struct folio* folio, u64 handle, bool cold, bool check_gen,
++                       u64 generation, s64 m0, s64 m1);
++int cache_ext_l1_iterate(struct mem_cgroup* memcg, u64 list, void* iter_fn,
++                         struct cache_ext_iterate_opts* opts,
++                         struct cache_ext_eviction_ctx* ctx, bool extended);
++int cache_ext_l1_list_del(struct folio* folio);
++int cache_ext_l1_meta_get(struct folio* folio, u32 idx, u64 generation, s64* val);
++int cache_ext_l1_meta_add(struct folio* folio, u32 idx, s64 delta, s64 cap,
++                          bool check_gen, u64 generation, s64* old);
++int cache_ext_l1_meta_set(struct folio* folio, u32 idx, s64 value, bool check_gen,
++                          u64 generation);
++int cache_ext_l1_can_admit(struct folio* folio);
+ #endif // _LINUX_CACHE_EXT_H
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -382,10 +382,18 @@
+ 	atomic64_t cache_ext_reclaim_stats[CACHE_EXT_RECLAIM_NR_STATS];
+ 	/* Failure-only lifecycle counter, kept out of per-reclaim stack stats. */
+ 	atomic64_t cache_ext_node_alloc_fail_folios;
++	/* cache_ext L1: node-API kfunc calls on lruvec-backend pages (expect 0). */
++	atomic64_t cache_ext_node_api_calls;
+ 
+ 	struct mem_cgroup_per_node *nodeinfo[];
+ };
+ 
++/* cache_ext: backend of the last attach; the registry in nodeinfo[0] owns it. */
++static inline unsigned int cache_ext_memcg_backend(struct mem_cgroup *memcg)
++{
++	return READ_ONCE(memcg->nodeinfo[0]->cache_ext_ds_registry.backend);
++}
++
+ /*
+  * size of first charge trial.
+  * TODO: maybe necessary to use big numbers in big irons or dynamic based of the
+--- a/include/linux/mm_inline.h
++++ b/include/linux/mm_inline.h
+@@ -314,6 +314,69 @@
+ 
+ #endif /* CONFIG_LRU_GEN */
+ 
++/*
++ * cache_ext L1 (lruvec backend). A folio whose state word carries a home list
++ * id is linked on lruvec->ce.lists[id] instead of a native list, and counted as
++ * LRU_INACTIVE_FILE. Every linker and unlinker of an LRU folio goes through
++ * lruvec_add_folio{,_tail}() and lruvec_del_folio(), so these two branches keep
++ * the invariant: a folio on a classic LRU that is evictable and has a nonzero
++ * home id is linked on its home list. Caller holds lruvec->lru_lock.
++ *
++ * Both run after the lru_gen calls, in the same order for add and del. Attach
++ * refuses the lruvec backend while MGLRU is on. If MGLRU is turned on while a
++ * policy is attached, new links go to MGLRU and stay reclaimable; folios already
++ * on the policy lists stay there until MGLRU is off again or detach drains them.
++ *
++ * Returns true if the folio went onto a policy list.
++ */
++static __always_inline bool ce_lruvec_add(struct lruvec *lruvec, struct folio *folio,
++					  bool tail)
++{
++	unsigned long w = READ_ONCE(folio->cache_ext_state);
++	unsigned int id = ce_home(w);
++	bool cold;
++	long nr;
++
++	if (likely(!id))
++		return false;			/* unmanaged, or a node pointer */
++	if (folio_test_unevictable(folio))
++		return false;			/* native unevictable; keep the home id */
++	if (!lruvec->ce.enabled || ce_epoch(w) != lruvec->ce.epoch ||
++	    !folio->mapping || folio_test_anon(folio) ||
++	    folio_test_swapbacked(folio) || folio_test_large(folio)) {
++		/* Stale or not linkable: the folio goes native without a word. */
++		WRITE_ONCE(folio->cache_ext_state, 0);
++		return false;
++	}
++	folio_clear_active(folio);
++	nr = folio_nr_pages(folio);
++	update_lru_size(lruvec, LRU_INACTIVE_FILE, folio_zonenum(folio), nr);
++	/* Always consume the cold-end request, also when @tail decides anyway. */
++	cold = ce_word_andnot(&folio->cache_ext_state, CE_INSERT_COLD) & CE_INSERT_COLD;
++	if (tail || cold)
++		list_add_tail(&folio->lru, &lruvec->ce.lists[id]);	/* cold end */
++	else
++		list_add(&folio->lru, &lruvec->ce.lists[id]);		/* hot end */
++	lruvec->ce.nr_pages[id] += nr;
++	return true;
++}
++
++/* Unlink a managed folio; its home id stays in the word for putback. */
++static __always_inline bool ce_lruvec_del(struct lruvec *lruvec, struct folio *folio)
++{
++	unsigned int id = ce_home(READ_ONCE(folio->cache_ext_state));
++	long nr;
++
++	if (likely(!id) || folio_test_unevictable(folio))
++		return false;
++	VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
++	nr = folio_nr_pages(folio);
++	list_del(&folio->lru);
++	update_lru_size(lruvec, LRU_INACTIVE_FILE, folio_zonenum(folio), -nr);
++	lruvec->ce.nr_pages[id] -= nr;
++	return true;
++}
++
+ static __always_inline
+ void lruvec_add_folio(struct lruvec *lruvec, struct folio *folio)
+ {
+@@ -322,6 +385,9 @@
+ 	if (lru_gen_add_folio(lruvec, folio, false))
+ 		return;
+ 
++	if (ce_lruvec_add(lruvec, folio, false))
++		return;
++
+ 	update_lru_size(lruvec, lru, folio_zonenum(folio),
+ 			folio_nr_pages(folio));
+ 	if (lru != LRU_UNEVICTABLE)
+@@ -336,6 +402,9 @@
+ 	if (lru_gen_add_folio(lruvec, folio, true))
+ 		return;
+ 
++	if (ce_lruvec_add(lruvec, folio, true))
++		return;
++
+ 	update_lru_size(lruvec, lru, folio_zonenum(folio),
+ 			folio_nr_pages(folio));
+ 	/* This is not expected to be used on LRU_UNEVICTABLE */
+@@ -350,6 +419,9 @@
+ 	if (lru_gen_del_folio(lruvec, folio, false))
+ 		return;
+ 
++	if (ce_lruvec_del(lruvec, folio))
++		return;
++
+ 	if (lru != LRU_UNEVICTABLE)
+ 		list_del(&folio->lru);
+ 	update_lru_size(lruvec, lru, folio_zonenum(folio),
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -192,8 +192,15 @@
+ 	 * access hooks find per-folio policy metadata without taking the
+ 	 * valid_folios_set bucket lock and without doing a hash lookup.
+ 	 * valid_folios_set remains the authoritative registry and fallback.
++	 *
++	 * cache_ext L1: the same field holds the lruvec backend's state word
++	 * when bit 0 is set (<linux/cache_ext_state.h>). Node pointers are
++	 * 8-byte aligned, so bit 0 tells the two apart.
+ 	 */
+-	struct cache_ext_list_node *cache_ext_node;
++	union {
++		struct cache_ext_list_node *cache_ext_node;	/* bit 0 clear */
++		unsigned long cache_ext_state;			/* bit 0 set */
++	};
+ 
+ 	/*
+ 	 * On machines where all RAM is mapped into kernel address space,
+@@ -329,7 +336,10 @@
+ #ifdef CONFIG_MEMCG
+ 			unsigned long memcg_data;
+ #endif
+-			struct cache_ext_list_node *cache_ext_node;
++			union {
++				struct cache_ext_list_node *cache_ext_node;
++				unsigned long cache_ext_state;
++			};
+ 	/* private: the union with struct page is transitional */
+ 		};
+ 		struct page page;
+@@ -386,6 +396,7 @@
+ FOLIO_MATCH(memcg_data, memcg_data);
+ #endif
+ FOLIO_MATCH(cache_ext_node, cache_ext_node);
++FOLIO_MATCH(cache_ext_state, cache_ext_state);
+ #undef FOLIO_MATCH
+ #define FOLIO_MATCH(pg, fl)						\
+ 	static_assert(offsetof(struct folio, fl) ==			\
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -22,6 +22,7 @@
+ #include <linux/mm_types.h>
+ #include <linux/page-flags.h>
+ #include <linux/local_lock.h>
++#include <linux/cache_ext_state.h>
+ #include <asm/page.h>
+ 
+ /* Free memory management - zoned buddy allocator.  */
+@@ -641,6 +642,8 @@
+ #ifdef CONFIG_MEMCG
+ 	struct pglist_data *pgdat;
+ #endif
++	/* cache_ext L1 policy lists; last, so lru_lock and lists[] keep their lines */
++	struct cache_ext_lruvec		ce;
+ };
+ 
+ /* Isolate unmapped pages */
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -54,7 +54,7 @@
+ 			   compaction.o show_mem.o shmem_quota.o\
+ 			   interval_tree.o list_lru.o workingset.o \
+ 			   debug.o gup.o mmap_lock.o \
+-			   cache_ext.o cache_ext_ds.o cache_ext_ghost.o $(mmu-y)
++			   cache_ext.o cache_ext_ds.o cache_ext_ghost.o cache_ext_lruvec.o $(mmu-y)
+ 
+ # Give 'page_alloc' its own module-parameter namespace
+ page-alloc-y := page_alloc.o
+--- a/mm/cache_ext.c
++++ b/mm/cache_ext.c
+@@ -3,11 +3,23 @@
+ #include <linux/btf.h>
+ #include <linux/kernel.h>
+ #include <linux/memcontrol.h>
++#include <linux/mm_inline.h>
+ #include <linux/mm_types.h>
++#include <linux/moduleparam.h>
+ #include <linux/types.h>
+ 
+ DEFINE_SRCU(cache_ext_srcu);
+ 
++/*
++ * cache_ext L1: backend for the next attach. 0 = node backend (default),
++ * 1 = lruvec backend. Read once per attach and stored in the memcg's registry,
++ * so changing it affects only later attaches. Built in: cache_ext.backend= on
++ * the command line, /sys/module/cache_ext/parameters/backend at run time.
++ */
++static unsigned int cache_ext_backend;
++module_param_named(backend, cache_ext_backend, uint, 0644);
++MODULE_PARM_DESC(backend, "cache_ext backend for new attaches: 0 node lists, 1 lruvec lists (L1)");
++
+ /* Called after the ops pointer is unpublished and before the SRCU drain.
+  * Closing the registry distinguishes new page-cache nodes from nodes owned
+  * by the policy that is about to be retired.
+@@ -161,6 +173,7 @@
+   struct cache_ext_ops* ops = kdata;
+   struct cgroup* cgrp = more_data;
+   struct mem_cgroup* memcg;
++  unsigned int backend;
+   int ret = 0;
+ 
+   if (!cgrp)
+@@ -176,10 +189,27 @@
+     pr_crit("cache_ext: failed to get memcg for registration!\n");
+     return -EINVAL;
+   }
+-  ret = cache_ext_ds_registry_begin_generation(memcg);
++  backend = READ_ONCE(cache_ext_backend);
++  if (backend > CACHE_EXT_BACKEND_LRUVEC)
++    return -EINVAL;
++  /* The lists use the classic LRU hooks and a 64-bit state word. */
++  if (backend == CACHE_EXT_BACKEND_LRUVEC &&
++      (lru_gen_enabled() || !IS_ENABLED(CONFIG_64BIT)))
++    return -EOPNOTSUPP;
++  ret = cache_ext_ds_registry_begin_generation(memcg, backend);
+   if (ret)
+     return ret;
+-  pr_info("cache_ext: Calling init\n");
++  if (backend == CACHE_EXT_BACKEND_LRUVEC)
++  {
++    ret = cache_ext_lruvec_prepare(memcg,
++        READ_ONCE(cache_ext_ds_registry_from_memcg(memcg)->generation));
++    if (ret)
++    {
++      cache_ext_ds_registry_del_all(memcg);
++      return ret;
++    }
++  }
++  pr_info("cache_ext: Calling init (backend %u)\n", backend);
+   if (ops->init)
+   {
+     ret = ops->init(memcg);
+@@ -191,6 +221,9 @@
+       return ret;
+     }
+   }
++  /* Links allowed from here; the ops pointer is published after we return. */
++  if (backend == CACHE_EXT_BACKEND_LRUVEC)
++    cache_ext_lruvec_enable(memcg);
+ 
+   pr_info("cache_ext: Registering struct ops\n");
+   return 0;
+@@ -217,6 +250,11 @@
+     return;
+   }
+   pr_info("cache_ext: unreg: Memcg pointer: %p\n", memcg);
++  /* Runs after the ops were unpublished and synchronize_srcu(): move every
++   * managed folio back to the native lists before the registry goes.
++   */
++  if (cache_ext_memcg_backend(memcg) == CACHE_EXT_BACKEND_LRUVEC)
++    cache_ext_lruvec_drain(memcg);
+   cache_ext_ds_registry_del_all(memcg);
+ }
+ 
+--- a/mm/cache_ext_ds.c
++++ b/mm/cache_ext_ds.c
+@@ -13,6 +13,8 @@
+ #include <linux/sort.h>
+ #include <linux/spinlock.h>
+ 
++#include "cache_ext_internal.h"
++
+ MODULE_LICENSE("GPL");
+ 
+ /* Legacy pop has only an opaque handle, no memcg. Validate it without
+@@ -176,7 +178,7 @@
+   bool ready;
+ 
+   rcu_read_lock();
+-  node = READ_ONCE(src->cache_ext_node);
++  node = cache_ext_folio_node(src);	/* a state word is "no node" */
+   ready = !node || (READ_ONCE(node->folio) == src &&
+                    cache_ext_list_node_migrating(node) &&
+                    !cache_ext_list_node_removed(node) &&
+@@ -204,7 +206,7 @@
+     return -EAGAIN;
+ 
+   rcu_read_lock();
+-  node = READ_ONCE(src->cache_ext_node);
++  node = cache_ext_folio_node(src);	/* a state word is "no node" */
+   if (!node)
+     goto out_rcu;
+ 
+@@ -314,7 +316,7 @@
+   if (!folio)
+     return NULL;
+ 
+-  node = READ_ONCE(folio->cache_ext_node);
++  node = cache_ext_folio_node(folio);	/* a state word is "no node" */
+   if (!node || cache_ext_list_node_removed(node) ||
+       cache_ext_list_node_freed(node) || READ_ONCE(node->folio) != folio)
+     return NULL;
+@@ -448,6 +450,9 @@
+ 
+   if (!folio || !generation || !folio_memcg(folio))
+     return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_admit(folio, list_id, false, true, generation,
++                              (s64)metadata0, (s64)metadata1);
+   registry = cache_ext_ds_registry_from_folio(folio);
+   write_lock_irqsave(&registry->lock, flags);
+   if (registry->generation != generation)
+@@ -593,30 +598,6 @@
+   return folio;
+ }
+ 
+-enum cache_ext_iter_callback_ret
+-{
+-  CACHE_EXT_CONTINUE_ITER = 0,
+-  CACHE_EXT_STOP_ITER = 1,
+-  CACHE_EXT_EVICT_NODE = 2,
+-  CACHE_EXT_RETRY_LATER = 3,
+-};
+-
+-enum cache_ext_iter_ret
+-{
+-  CACHE_EXT_DONE_ITER = 0,
+-  CACHE_EXT_MAX_ITER_REACHED = 8,
+-  CACHE_EXT_EVICT_ARRAY_FILLED = 9,
+-};
+-
+-static bool cache_ext_evict_ctx_full(struct cache_ext_eviction_ctx* ctx)
+-{
+-  if (!ctx)
+-    return false;
+-
+-  return ctx->nr_folios_to_evict >= ctx->request_nr_folios_to_evict ||
+-         ctx->nr_folios_to_evict >= ARRAY_SIZE(ctx->folios_to_evict);
+-}
+-
+ int cache_ext_list_iterate(struct mem_cgroup* memcg,
+                            struct cache_ext_list* list, void* iter_fn,
+                            struct cache_ext_eviction_ctx* ctx)
+@@ -702,76 +683,6 @@
+   return ret;
+ }
+ 
+-enum cache_ext_iterate_mode
+-{
+-  CACHE_EXT_ITERATE_SKIP = 0,
+-  CACHE_EXT_ITERATE_HEAD,
+-  CACHE_EXT_ITERATE_TAIL,
+-  CACHE_EXT_ITERATE_MAX,
+-};
+-
+-enum cache_ext_iterate_list
+-{
+-  CACHE_EXT_ITERATE_SELF = 0,
+-};
+-
+-struct cache_ext_iterate_opts
+-{
+-  // Options for CACHE_EXT_CONTINUE_ITER nodes
+-  u64 continue_list;
+-  u64 continue_mode;
+-
+-  // Options for CACHE_EXT_EVICT_NODE nodes
+-  u64 evict_list;
+-  u64 evict_mode;
+-
+-  // Options for CACHE_EXT_RETRY_LATER nodes
+-  u64 retry_list;
+-  u64 retry_mode;
+-
+-  // Options for deferred dirty/writeback nodes
+-  u64 deferred_list;
+-  u64 deferred_mode;
+-
+-  // Output
+-  u64 nr_folios_continue;
+-  u64 nr_folios_evict;
+-  u64 nr_folios_retry;
+-  u64 nr_folios_deferred;
+-};
+-
+-static bool cache_ext_validate_iterate_opts(struct cache_ext_iterate_opts* opts)
+-{
+-  if (opts->continue_mode >= CACHE_EXT_ITERATE_MAX)
+-    return false;
+-
+-  if (opts->evict_mode >= CACHE_EXT_ITERATE_MAX)
+-    return false;
+-
+-  if (opts->retry_mode >= CACHE_EXT_ITERATE_MAX)
+-    return false;
+-
+-  if (opts->deferred_mode >= CACHE_EXT_ITERATE_MAX)
+-    return false;
+-
+-  if (opts->continue_list != CACHE_EXT_ITERATE_SELF &&
+-      opts->continue_mode == CACHE_EXT_ITERATE_SKIP)
+-    return false;
+-
+-  if (opts->evict_list != CACHE_EXT_ITERATE_SELF &&
+-      opts->evict_mode == CACHE_EXT_ITERATE_SKIP)
+-    return false;
+-
+-  if (opts->retry_list != CACHE_EXT_ITERATE_SELF &&
+-      opts->retry_mode == CACHE_EXT_ITERATE_SKIP)
+-    return false;
+-
+-  if (opts->deferred_list != CACHE_EXT_ITERATE_SELF &&
+-      opts->deferred_mode == CACHE_EXT_ITERATE_SKIP)
+-    return false;
+-  return true;
+-}
+-
+ int cache_ext_list_iterate_extended(struct mem_cgroup* memcg,
+                                     struct cache_ext_list* list, void* iter_fn,
+                                     struct cache_ext_iterate_opts* opts,
+@@ -1018,6 +929,8 @@
+ 
+   if (!folio)
+     return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_admit(folio, list, true, false, 0, 0, 0);
+   list_ptr = cache_ext_ds_registry_get(
+       cache_ext_ds_registry_from_folio(folio), list);
+   if (!list_ptr)
+@@ -1032,6 +945,8 @@
+ 
+   if (!folio)
+     return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_admit(folio, list, false, false, 0, 0, 0);
+   list_ptr = cache_ext_ds_registry_get(
+       cache_ext_ds_registry_from_folio(folio), list);
+   if (!list_ptr)
+@@ -1046,6 +961,9 @@
+ 
+   if (!folio)
+     return -1;
++  /* L1: a move on access needs the per-CPU deferred batch (E4). */
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return -EOPNOTSUPP;
+   list_ptr = cache_ext_ds_registry_get(
+       cache_ext_ds_registry_from_folio(folio), list);
+   if (!list_ptr)
+@@ -1056,11 +974,14 @@
+ 
+ __bpf_kfunc int bpf_cache_ext_list_del(struct folio* folio)
+ {
++  if (folio && cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_list_del(folio);
+   return cache_ext_list_del(folio);
+ };
+ 
+ __bpf_kfunc struct folio* bpf_cache_ext_list_pop(u64 list, bool tail)
+ {
++  /* L1 handles are never in cache_ext_live_lists, so this returns NULL. */
+   struct cache_ext_list* list_ptr = cache_ext_list_lookup_handle(list);
+   if (!list_ptr)
+     return NULL;
+@@ -1074,7 +995,11 @@
+     struct cache_ext_eviction_ctx* ctx)
+ {
+   struct cache_ext_ds_registry* registry = cache_ext_ds_registry_from_memcg(memcg);
+-  struct cache_ext_list* list_ptr = cache_ext_ds_registry_get(registry, list);
++  struct cache_ext_list* list_ptr;
++
++  if (READ_ONCE(registry->backend) == CACHE_EXT_BACKEND_LRUVEC)
++    return cache_ext_l1_iterate(memcg, list, (void*)iter_fn, NULL, ctx, false);
++  list_ptr = cache_ext_ds_registry_get(registry, list);
+   if (!list_ptr)
+     return -1;
+ 
+@@ -1086,7 +1011,11 @@
+     int(iter_fn)(int idx, struct cache_ext_list_node* node))
+ {
+   struct cache_ext_ds_registry* registry = cache_ext_ds_registry_from_memcg(memcg);
+-  struct cache_ext_list* list_ptr = cache_ext_ds_registry_get(registry, list);
++  struct cache_ext_list* list_ptr;
++
++  if (READ_ONCE(registry->backend) == CACHE_EXT_BACKEND_LRUVEC)
++    return -EOPNOTSUPP;
++  list_ptr = cache_ext_ds_registry_get(registry, list);
+   if (!list_ptr)
+     return -1;
+ 
+@@ -1103,7 +1032,11 @@
+     return -1;
+ 
+   struct cache_ext_ds_registry* registry = cache_ext_ds_registry_from_memcg(memcg);
+-  struct cache_ext_list* list_ptr = cache_ext_ds_registry_get(registry, list);
++  struct cache_ext_list* list_ptr;
++
++  if (READ_ONCE(registry->backend) == CACHE_EXT_BACKEND_LRUVEC)
++    return cache_ext_l1_iterate(memcg, list, (void*)iter_fn, opts, ctx, true);
++  list_ptr = cache_ext_ds_registry_get(registry, list);
+   if (!list_ptr)
+     return -1;
+ 
+@@ -1516,6 +1449,10 @@
+                           struct sampling_options* opts,
+                           struct cache_ext_eviction_ctx* ctx)
+ {
++  /* L1: neither FIFO nor S3FIFO samples (proposal §3 item 2). */
++  if (READ_ONCE(cache_ext_ds_registry_from_memcg(memcg)->backend) ==
++      CACHE_EXT_BACKEND_LRUVEC)
++    return -EOPNOTSUPP;
+   scoped_guard(preempt)
+   {
+     return __bpf_cache_ext_list_sample(memcg, list, score_fn, opts, ctx);
+@@ -1529,6 +1466,9 @@
+                                    struct cache_ext_sample_opts* opts,
+                                    struct cache_ext_eviction_ctx* ctx)
+ {
++  if (READ_ONCE(cache_ext_ds_registry_from_memcg(memcg)->backend) ==
++      CACHE_EXT_BACKEND_LRUVEC)
++    return -EOPNOTSUPP;
+   scoped_guard(preempt)
+   {
+     return __bpf_cache_ext_list_sample_extended(memcg, list, score_fn, opts, ctx);
+@@ -1609,6 +1549,8 @@
+   registry->generation = 0;
+   registry->closing = false;
+   RCU_INIT_POINTER(registry->ghost_fifo, NULL);
++  registry->backend = CACHE_EXT_BACKEND_NODE;
++  registry->id_bitmap = 0;
+ }
+ 
+ /* Never recycle a generation within a boot, including failed attachments.
+@@ -1616,7 +1558,8 @@
+  */
+ static atomic64_t cache_ext_generation_sequence = ATOMIC64_INIT(0);
+ 
+-int cache_ext_ds_registry_begin_generation(struct mem_cgroup* memcg)
++int cache_ext_ds_registry_begin_generation(struct mem_cgroup* memcg,
++                                           unsigned int backend)
+ {
+   struct cache_ext_ds_registry* registry = cache_ext_ds_registry_from_memcg(memcg);
+   unsigned long flags;
+@@ -1637,6 +1580,9 @@
+   }
+   WRITE_ONCE(registry->generation, (u64)previous + 1);
+   registry->closing = false;
++  /* L1: the backend is chosen per attach; ids are handed out per attach. */
++  WRITE_ONCE(registry->backend, (u8)backend);
++  WRITE_ONCE(registry->id_bitmap, 0);
+ out:
+   write_unlock_irqrestore(&registry->lock, flags);
+   return ret;
+@@ -1767,6 +1713,7 @@
+   write_lock_irqsave(&registry->lock, flags);
+   registry->closing = true;
+   WRITE_ONCE(registry->generation, 0);
++  WRITE_ONCE(registry->id_bitmap, 0);
+   ghost = rcu_dereference_protected(registry->ghost_fifo, 1);
+   RCU_INIT_POINTER(registry->ghost_fifo, NULL);
+   hash_for_each_safe(registry->ds_hash, bkt, tmp, cur_list, h_node)
+@@ -1808,6 +1755,13 @@
+ 
+ __bpf_kfunc u64 bpf_cache_ext_ds_registry_new_list(struct mem_cgroup* memcg)
+ {
++  struct cache_ext_ds_registry* registry;
++
++  if (!memcg)
++    return 0;
++  registry = cache_ext_ds_registry_from_memcg(memcg);
++  if (READ_ONCE(registry->backend) == CACHE_EXT_BACKEND_LRUVEC)
++    return cache_ext_l1_new_list(registry);
+   return (u64)cache_ext_ds_registry_new_list(memcg);
+ }
+ 
+@@ -1824,7 +1778,7 @@
+   struct mem_cgroup* memcg = folio_memcg(folio);
+   if (!memcg)
+     return 0;
+-  return (u64)cache_ext_ds_registry_new_list(memcg);
++  return bpf_cache_ext_ds_registry_new_list(memcg);
+ }
+ 
+ BTF_SET8_START(cache_ext_registry_ops)
+@@ -1929,6 +1883,27 @@
+   return CACHE_EXT_NODE_EVER_ADMITTED;
+ }
+ 
++/* cache_ext L1: the node-API kfuncs return NULL for lruvec-backend folios and
++ * count the call (memory.cache_ext_reclaim_stat node_api_calls; the smoke test
++ * requires 0). A node pointer takes the first branch with no extra load.
++ */
++static __always_inline struct cache_ext_list_node*
++cache_ext_node_api_folio_node(struct folio* folio)
++{
++  unsigned long w = READ_ONCE(folio->cache_ext_state);
++  struct mem_cgroup* memcg;
++
++  if (likely(w && !(w & CE_TAG)))
++    return (struct cache_ext_list_node*)w;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++  {
++    memcg = folio_memcg(folio);
++    if (memcg)
++      atomic64_inc(&memcg->cache_ext_node_api_calls);
++  }
++  return NULL;
++}
++
+ __bpf_kfunc struct cache_ext_list_node* bpf_cache_ext_folio_to_node(struct folio* folio)
+ {
+   if (!folio)
+@@ -1940,7 +1915,7 @@
+    * lookup on the folio_accessed hot path.  valid_folios_set remains the
+    * authoritative registry and fallback below.
+    */
+-  struct cache_ext_list_node* node = READ_ONCE(folio->cache_ext_node);
++  struct cache_ext_list_node* node = cache_ext_node_api_folio_node(folio);
+   if (node && !cache_ext_list_node_removed(node) &&
+       !cache_ext_list_node_freed(node) &&
+       READ_ONCE(node->folio) == folio)
+@@ -1956,8 +1931,11 @@
+ __bpf_kfunc struct cache_ext_list_node*
+ bpf_cache_ext_folio_to_ready_node(struct folio* folio, u64 generation)
+ {
+-  struct cache_ext_list_node* node = cache_ext_folio_to_node_fast(folio);
++  struct cache_ext_list_node* node;
+ 
++  if (!folio || !cache_ext_node_api_folio_node(folio))
++    return NULL;
++  node = cache_ext_folio_to_node_fast(folio);
+   if (!node || !generation ||
+       smp_load_acquire(&node->ready_generation) != generation)
+     return NULL;
+@@ -1978,7 +1956,23 @@
+ __bpf_kfunc int bpf_cache_ext_folio_set_metadata(struct folio* folio,
+                                                   void* data, u32 data__sz)
+ {
+-  struct cache_ext_list_node* node = bpf_cache_ext_folio_to_node(folio);
++  struct cache_ext_list_node* node;
++
++  /* L1: the same meaning through the state word (24-bit, saturating). */
++  if (folio && cache_ext_folio_on_lruvec_backend(folio))
++  {
++    const u64* v = data;
++    int ret = 0;
++
++    if (data__sz > 2 * sizeof(u64))
++      return -EINVAL;
++    if (data__sz >= 8)
++      ret = cache_ext_l1_meta_set(folio, 0, (s64)v[0], false, 0);
++    if (!ret && data__sz >= 16)
++      ret = cache_ext_l1_meta_set(folio, 1, (s64)v[1], false, 0);
++    return ret ? -EINVAL : 0;
++  }
++  node = bpf_cache_ext_folio_to_node(folio);
+   if (!node || data__sz > sizeof(node->metadata))
+     return -EINVAL;
+   metadata_copy(node->metadata, data, data__sz);
+@@ -1988,7 +1982,18 @@
+ __bpf_kfunc u64 bpf_cache_ext_folio_add_metadata(struct folio* folio, u32 idx,
+                                                   u64 val)
+ {
+-  struct cache_ext_list_node* node = bpf_cache_ext_folio_to_node(folio);
++  struct cache_ext_list_node* node;
++
++  /* L1: returns the old value like the atomic add; saturates at 24 bits. */
++  if (folio && cache_ext_folio_on_lruvec_backend(folio))
++  {
++    s64 old = 0;
++
++    if (cache_ext_l1_meta_add(folio, idx, (s64)val, CE_META_MAX, false, 0, &old))
++      return 0;
++    return (u64)old;
++  }
++  node = bpf_cache_ext_folio_to_node(folio);
+   if (!node || idx > 1)
+     return 0;
+   return __sync_fetch_and_add(&node->metadata[idx], val);
+@@ -2011,6 +2016,84 @@
+   return __sync_fetch_and_add(&node->metadata[idx], val);
+ }
+ 
++/*
++ * cache_ext L1 accessors, both backends (plan §3.10). They fail with -ENOENT
++ * for a folio that this attach (@generation) has not admitted, which is what
++ * folio_to_ready_node returning NULL means. Values are signed and saturate at
++ * 24 bits on both backends, so one policy object behaves the same on either.
++ */
++__bpf_kfunc int bpf_cache_ext_folio_meta_get(struct folio* folio, u32 idx,
++                                             u64 generation, s64* val)
++{
++  struct cache_ext_list_node* node;
++
++  if (!folio || !val || idx > 1)
++    return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_meta_get(folio, idx, generation, val);
++  node = bpf_cache_ext_folio_to_ready_node(folio, generation);
++  if (!node)
++    return -ENOENT;
++  *val = (s64)READ_ONCE(node->metadata[idx]);
++  return 0;
++}
++
++/* Saturates at min(cap, 2^23 - 1) and at -2^23 in one cmpxchg loop. */
++__bpf_kfunc int bpf_cache_ext_folio_meta_add(struct folio* folio, u32 idx, s64 delta,
++                                             s64 cap, u64 generation)
++{
++  struct cache_ext_list_node* node;
++  s64 hi, v;
++  u64 old;
++
++  if (!folio || idx > 1)
++    return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_meta_add(folio, idx, delta, cap, true, generation, NULL);
++  node = bpf_cache_ext_folio_to_ready_node(folio, generation);
++  if (!node)
++    return -ENOENT;
++  hi = clamp_t(s64, cap, CE_META_MIN, CE_META_MAX);
++  delta = clamp_t(s64, delta, -(1LL << 40), 1LL << 40);
++  old = READ_ONCE(node->metadata[idx]);
++  do
++  {
++    v = clamp_t(s64, ce_meta_clamp((s64)old) + delta, CE_META_MIN, hi);
++  } while ((u64)v != old && !try_cmpxchg64(&node->metadata[idx], &old, (u64)v));
++  return 0;
++}
++
++__bpf_kfunc int bpf_cache_ext_folio_meta_set(struct folio* folio, u32 idx, s64 value,
++                                             u64 generation)
++{
++  struct cache_ext_list_node* node;
++
++  if (!folio || idx > 1)
++    return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_meta_set(folio, idx, value, true, generation);
++  node = bpf_cache_ext_folio_to_ready_node(folio, generation);
++  if (!node)
++    return -ENOENT;
++  WRITE_ONCE(node->metadata[idx], (u64)ce_meta_clamp(value));
++  return 0;
++}
++
++/* Replaces a policy's "does this folio have a node" check before admission.
++ * 1: admission can be attempted; 0: it can't. Node backend: the folio has a
++ * live node. Lruvec backend: called from folio_added for this folio, and the
++ * field is not a node-backend pointer. An earlier admission is reported by
++ * admit (-EEXIST), as today.
++ */
++__bpf_kfunc int bpf_cache_ext_folio_can_admit(struct folio* folio)
++{
++  if (!folio)
++    return -EINVAL;
++  if (cache_ext_folio_on_lruvec_backend(folio))
++    return cache_ext_l1_can_admit(folio);
++  return cache_ext_folio_to_node_fast(folio) ? 1 : 0;
++}
++
+ BTF_SET8_START(cache_ext_handle_ops)
+ BTF_ID_FLAGS(func, bpf_cache_ext_admission_tracking_mask)
+ BTF_ID_FLAGS(func, bpf_cache_ext_folio_to_handle)
+@@ -2029,6 +2112,10 @@
+ BTF_ID_FLAGS(func, bpf_cache_ext_folio_add_metadata)
+ BTF_ID_FLAGS(func, bpf_cache_ext_node_set_metadata)
+ BTF_ID_FLAGS(func, bpf_cache_ext_node_add_metadata)
++BTF_ID_FLAGS(func, bpf_cache_ext_folio_meta_get)
++BTF_ID_FLAGS(func, bpf_cache_ext_folio_meta_add)
++BTF_ID_FLAGS(func, bpf_cache_ext_folio_meta_set)
++BTF_ID_FLAGS(func, bpf_cache_ext_folio_can_admit)
+ BTF_SET8_END(cache_ext_handle_ops)
+ 
+ static const struct btf_kfunc_id_set cache_ext_kfunc_set_handle_ops = {
+--- /dev/null
++++ b/mm/cache_ext_internal.h
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _MM_CACHE_EXT_INTERNAL_H
++#define _MM_CACHE_EXT_INTERNAL_H
++
++/*
++ * Iteration types shared by mm/cache_ext_ds.c (node backend) and
++ * mm/cache_ext_lruvec.c (lruvec backend, cache_ext L1). Moved here unchanged
++ * from mm/cache_ext_ds.c; the BPF-visible layout and values are the same.
++ */
++
++#include <linux/cache_ext.h>
++#include <linux/kernel.h>
++#include <linux/mm_types.h>
++#include <linux/types.h>
++
++enum cache_ext_iter_callback_ret
++{
++  CACHE_EXT_CONTINUE_ITER = 0,
++  CACHE_EXT_STOP_ITER = 1,
++  CACHE_EXT_EVICT_NODE = 2,
++  CACHE_EXT_RETRY_LATER = 3,
++};
++
++enum cache_ext_iter_ret
++{
++  CACHE_EXT_DONE_ITER = 0,
++  CACHE_EXT_MAX_ITER_REACHED = 8,
++  CACHE_EXT_EVICT_ARRAY_FILLED = 9,
++};
++
++static inline bool cache_ext_evict_ctx_full(struct cache_ext_eviction_ctx* ctx)
++{
++  if (!ctx)
++    return false;
++
++  return ctx->nr_folios_to_evict >= ctx->request_nr_folios_to_evict ||
++         ctx->nr_folios_to_evict >= ARRAY_SIZE(ctx->folios_to_evict);
++}
++
++enum cache_ext_iterate_mode
++{
++  CACHE_EXT_ITERATE_SKIP = 0,
++  CACHE_EXT_ITERATE_HEAD,
++  CACHE_EXT_ITERATE_TAIL,
++  CACHE_EXT_ITERATE_MAX,
++};
++
++enum cache_ext_iterate_list
++{
++  CACHE_EXT_ITERATE_SELF = 0,
++};
++
++struct cache_ext_iterate_opts
++{
++  // Options for CACHE_EXT_CONTINUE_ITER nodes
++  u64 continue_list;
++  u64 continue_mode;
++
++  // Options for CACHE_EXT_EVICT_NODE nodes
++  u64 evict_list;
++  u64 evict_mode;
++
++  // Options for CACHE_EXT_RETRY_LATER nodes
++  u64 retry_list;
++  u64 retry_mode;
++
++  // Options for deferred dirty/writeback nodes
++  u64 deferred_list;
++  u64 deferred_mode;
++
++  // Output
++  u64 nr_folios_continue;
++  u64 nr_folios_evict;
++  u64 nr_folios_retry;
++  u64 nr_folios_deferred;
++};
++
++static inline bool cache_ext_validate_iterate_opts(struct cache_ext_iterate_opts* opts)
++{
++  if (opts->continue_mode >= CACHE_EXT_ITERATE_MAX)
++    return false;
++
++  if (opts->evict_mode >= CACHE_EXT_ITERATE_MAX)
++    return false;
++
++  if (opts->retry_mode >= CACHE_EXT_ITERATE_MAX)
++    return false;
++
++  if (opts->deferred_mode >= CACHE_EXT_ITERATE_MAX)
++    return false;
++
++  if (opts->continue_list != CACHE_EXT_ITERATE_SELF &&
++      opts->continue_mode == CACHE_EXT_ITERATE_SKIP)
++    return false;
++
++  if (opts->evict_list != CACHE_EXT_ITERATE_SELF &&
++      opts->evict_mode == CACHE_EXT_ITERATE_SKIP)
++    return false;
++
++  if (opts->retry_list != CACHE_EXT_ITERATE_SELF &&
++      opts->retry_mode == CACHE_EXT_ITERATE_SKIP)
++    return false;
++
++  if (opts->deferred_list != CACHE_EXT_ITERATE_SELF &&
++      opts->deferred_mode == CACHE_EXT_ITERATE_SKIP)
++    return false;
++  return true;
++}
++
++#endif /* _MM_CACHE_EXT_INTERNAL_H */
+--- /dev/null
++++ b/mm/cache_ext_lruvec.c
+@@ -0,0 +1,903 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cache_ext L1: the lruvec backend (cache_ext.backend=1).
++ *
++ * Policy lists live in struct lruvec (struct cache_ext_lruvec) and link folios
++ * through folio->lru under lruvec->lru_lock. Per-folio state lives in a state
++ * word that shares the folio's cache_ext_node field
++ * (<linux/cache_ext_state.h>). Policies keep today's kfunc API;
++ * mm/cache_ext_ds.c checks the backend and calls into this file.
++ *
++ * Design: scripts/OPTION_A_L1_STRUCTURE_FIRST.en.md (the plan) and
++ * scripts/OPTION_A_L1_PROPOSAL.en.md (the proposal) in the cache_ext tree.
++ *
++ * Layers (plan §12.4):
++ *   list helpers  ce_lruvec_add/ce_lruvec_del (mm_inline.h), ce_move and
++ *                 ce_to_native: the only writers of ce.lists[] and
++ *                 ce.nr_pages[] apart from list setup at attach
++ *   walker        ce_walk: walk order, bounds, deferred bits, the view and
++ *                 ctx->folios_to_evict[]; no reclaim code
++ *   sink          ce_sink_take: what EVICT does to a folio, under lru_lock
++ *   reclaim       cache_ext_l1_reclaim and cache_ext_lruvec_fallback own the
++ *                 sink's list and pass it to reclaim_pages_with_stats()
++ */
++
++#include <linux/bpf.h>
++#include <linux/cache_ext.h>
++#include <linux/memcontrol.h>
++#include <linux/mm.h>
++#include <linux/mm_inline.h>
++#include <linux/mmzone.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/swap.h>
++
++#include "internal.h"
++#include "cache_ext_internal.h"
++
++#define CE_MAX_ITER 4096	/* same bound as the node backend's walk */
++
++/* What EVICT does to a folio. The reclaim entry owns @out. */
++struct ce_sink {
++	enum ce_sink_kind { CE_SINK_ISOLATE } kind;	/* a later milestone may add kinds */
++	struct list_head *out;				/* CE_SINK_ISOLATE: the taken folios */
++	unsigned long nr_taken;				/* pages */
++	unsigned long nr_folios;
++};
++
++/* One evict_folios call. BPF sees &call->ctx and nothing else. */
++struct cache_ext_l1_call {
++	struct cache_ext_eviction_ctx ctx;
++	struct lruvec *lruvec;			/* what the walker walks */
++	struct mem_cgroup *memcg;
++	struct ce_sink *sink;			/* what EVICT does; NULL refuses EVICT */
++	bool in_walk;				/* a walker holds lru_lock */
++};
++
++/* Set with preemption disabled around ops->evict_folios. */
++static DEFINE_PER_CPU(struct cache_ext_l1_call *, cache_ext_l1_active);
++/* What callbacks receive instead of a node: folio and metadata, rest zero. */
++static DEFINE_PER_CPU(struct cache_ext_list_node, cache_ext_l1_view);
++/* Set with preemption disabled around ops->folio_added (mm/filemap.c). */
++DEFINE_PER_CPU(struct folio *, cache_ext_l1_adding);
++
++/******************************************************************************
++ * Handles, registry
++ *****************************************************************************/
++
++static struct cache_ext_ds_registry *ce_folio_registry(struct folio *folio)
++{
++	struct mem_cgroup *memcg = folio_memcg(folio);
++
++	return memcg ? cache_ext_ds_registry_from_memcg(memcg) : NULL;
++}
++
++/* A state word means the lruvec backend; a node pointer means the node backend;
++ * an empty field is decided by the memcg's backend.
++ */
++bool cache_ext_folio_on_lruvec_backend(struct folio *folio)
++{
++	unsigned long w = READ_ONCE(folio->cache_ext_state);
++	struct mem_cgroup *memcg;
++
++	if (w & CE_TAG)
++		return true;
++	if (w)
++		return false;
++	memcg = folio_memcg(folio);
++	return memcg && cache_ext_memcg_backend(memcg) == CACHE_EXT_BACKEND_LRUVEC;
++}
++
++/* No lock and no hash: a handle from an earlier attach fails on the generation. */
++static int ce_handle_id(struct cache_ext_ds_registry *reg, u64 handle)
++{
++	unsigned int id = handle & (CE_NR_LISTS - 1);
++	u64 gen = READ_ONCE(reg->generation);
++
++	if (!id || !gen || (handle >> CE_ID_BITS) != gen ||
++	    !(READ_ONCE(reg->id_bitmap) & BIT(id)))
++		return -ENOENT;
++	return id;
++}
++
++static int ce_target_id(struct cache_ext_ds_registry *reg, u64 handle, unsigned int self)
++{
++	return handle == CACHE_EXT_ITERATE_SELF ? (int)self : ce_handle_id(reg, handle);
++}
++
++u64 cache_ext_l1_new_list(struct cache_ext_ds_registry *reg)
++{
++	unsigned long flags;
++	unsigned int id;
++	u64 handle = 0;
++
++	write_lock_irqsave(&reg->lock, flags);
++	if (!reg->closing && reg->generation) {
++		for (id = 1; id < CE_NR_LISTS; id++) {
++			if (reg->id_bitmap & BIT(id))
++				continue;
++			WRITE_ONCE(reg->id_bitmap, (u8)(reg->id_bitmap | BIT(id)));
++			handle = CE_HANDLE(reg->generation, id);
++			break;
++		}
++	}
++	write_unlock_irqrestore(&reg->lock, flags);
++	return handle;		/* 0 when all ids are taken: init fails cleanly */
++}
++
++/******************************************************************************
++ * State word
++ *****************************************************************************/
++
++/* Admitted by this attach (or any attach if !check_gen). */
++static bool ce_word_current(unsigned long w, bool check_gen, u64 generation)
++{
++	if (!ce_home(w))
++		return false;
++	return !check_gen || (generation && ce_epoch(w) == (u8)generation);
++}
++
++/* Add saturating deltas to both metadata fields; gives up if the tag is gone. */
++static void ce_meta_add2(struct folio *folio, s64 d0, s64 d1)
++{
++	unsigned long old = READ_ONCE(folio->cache_ext_state), new;
++
++	d0 = clamp_t(s64, d0, -(1LL << 40), 1LL << 40);
++	d1 = clamp_t(s64, d1, -(1LL << 40), 1LL << 40);
++	do {
++		if (!(old & CE_TAG))
++			return;
++		new = ce_meta_put(old, 0, ce_meta(old, 0) + d0);
++		new = ce_meta_put(new, 1, ce_meta(old, 1) + d1);
++	} while (new != old && !try_cmpxchg(&folio->cache_ext_state, &old, new));
++}
++
++int cache_ext_l1_admit(struct folio *folio, u64 handle, bool cold, bool check_gen,
++		       u64 generation, s64 m0, s64 m1)
++{
++	struct cache_ext_ds_registry *reg = ce_folio_registry(folio);
++	unsigned long old, new;
++	unsigned int epoch;
++	int id;
++
++	if (!reg)
++		return -EINVAL;
++	if (check_gen && (!generation || READ_ONCE(reg->generation) != generation))
++		return -ESTALE;
++	id = ce_handle_id(reg, handle);
++	if (id < 0)
++		return id;
++	/* Only from folio_added, before folio_add_lru(): lru_add_fn reads the word
++	 * once under lru_lock to decide where the folio goes (proposal §5.12.3).
++	 */
++	if (this_cpu_read(cache_ext_l1_adding) != folio)
++		return -EINVAL;
++	/* L1 never links a large folio (hugetlb ones never reach an LRU and keep
++	 * the word in the pool); admitting one would leave policy counters that
++	 * folios_evicted can never debit.
++	 */
++	if (folio_test_large(folio))
++		return -EINVAL;
++	epoch = (u8)(handle >> CE_ID_BITS);
++	old = READ_ONCE(folio->cache_ext_state);
++	do {
++		if (old && !(old & CE_TAG))
++			return -EBUSY;		/* node left by a node-backend attach */
++		if (ce_home(old) && ce_epoch(old) == epoch)
++			return -EEXIST;
++		new = CE_TAG | FIELD_PREP(CE_ID_MASK, id) | FIELD_PREP(CE_EPOCH_MASK, epoch) |
++		      (cold ? CE_INSERT_COLD : 0);
++		new = ce_meta_put(new, 0, m0);
++		new = ce_meta_put(new, 1, m1);
++	} while (!try_cmpxchg(&folio->cache_ext_state, &old, new));
++	return 0;
++}
++
++/* The lruvec counterpart of "the folio has a usable node": called from
++ * folio_added for this folio, not a large folio, and the field is not a
++ * node-backend pointer. Whether it is already admitted is left to admit
++ * (-EEXIST), as today.
++ */
++int cache_ext_l1_can_admit(struct folio *folio)
++{
++	unsigned long w = READ_ONCE(folio->cache_ext_state);
++
++	if (this_cpu_read(cache_ext_l1_adding) != folio || folio_test_large(folio))
++		return 0;
++	return (w && !(w & CE_TAG)) ? 0 : 1;
++}
++
++int cache_ext_l1_meta_get(struct folio *folio, u32 idx, u64 generation, s64 *val)
++{
++	unsigned long w = READ_ONCE(folio->cache_ext_state);
++
++	if (idx > 1)
++		return -EINVAL;
++	if (!ce_word_current(w, true, generation))
++		return -ENOENT;
++	*val = ce_meta(w, idx);
++	return 0;
++}
++
++/* Saturates at min(cap, CE_META_MAX) and at CE_META_MIN in one cmpxchg. */
++int cache_ext_l1_meta_add(struct folio *folio, u32 idx, s64 delta, s64 cap,
++			  bool check_gen, u64 generation, s64 *oldv)
++{
++	unsigned long old = READ_ONCE(folio->cache_ext_state), new;
++	s64 hi = clamp_t(s64, cap, CE_META_MIN, CE_META_MAX);
++	s64 v;
++
++	if (idx > 1)
++		return -EINVAL;
++	delta = clamp_t(s64, delta, -(1LL << 40), 1LL << 40);
++	do {
++		if (!ce_word_current(old, check_gen, generation))
++			return -ENOENT;
++		v = clamp_t(s64, ce_meta(old, idx) + delta, CE_META_MIN, hi);
++		new = ce_meta_put(old, idx, v);
++	} while (new != old && !try_cmpxchg(&folio->cache_ext_state, &old, new));
++	if (oldv)
++		*oldv = ce_meta(old, idx);
++	return 0;
++}
++
++int cache_ext_l1_meta_set(struct folio *folio, u32 idx, s64 value, bool check_gen,
++			  u64 generation)
++{
++	unsigned long old = READ_ONCE(folio->cache_ext_state), new;
++
++	if (idx > 1)
++		return -EINVAL;
++	do {
++		if (!ce_word_current(old, check_gen, generation))
++			return -ENOENT;
++		new = ce_meta_put(old, idx, value);
++	} while (new != old && !try_cmpxchg(&folio->cache_ext_state, &old, new));
++	return 0;
++}
++
++/* Reclaim keep path (mm/vmscan.c): a kept dirty/writeback folio is skipped by
++ * the next walk once (plan §3.3, bit 12). Only for admitted words.
++ */
++bool cache_ext_folio_mark_reclaim_deferred(struct folio *folio)
++{
++	unsigned long old = READ_ONCE(folio->cache_ext_state);
++
++	do {
++		if (!ce_home(old))
++			return false;
++		if (old & CE_RECLAIM_DEFERRED)
++			return true;
++	} while (!try_cmpxchg(&folio->cache_ext_state, &old, old | CE_RECLAIM_DEFERRED));
++	return true;
++}
++
++/******************************************************************************
++ * List helpers. With ce_lruvec_add/ce_lruvec_del in mm_inline.h, these are the
++ * only writers of ce.lists[] and ce.nr_pages[]. Caller holds lru_lock.
++ *****************************************************************************/
++
++/* To an end of list @to (the same list or another). Today's ITERATE_TAIL is
++ * the hot end (head here); ITERATE_HEAD is the cold end (tail here).
++ */
++static void ce_move(struct lruvec *lruvec, struct folio *folio, unsigned int from,
++		    unsigned int to, u64 mode)
++{
++	unsigned long old, new;
++	long nr;
++
++	if (mode == CACHE_EXT_ITERATE_SKIP)
++		return;
++	if (mode == CACHE_EXT_ITERATE_TAIL)
++		list_move(&folio->lru, &lruvec->ce.lists[to]);
++	else
++		list_move_tail(&folio->lru, &lruvec->ce.lists[to]);
++	if (to == from)
++		return;
++	nr = folio_nr_pages(folio);
++	lruvec->ce.nr_pages[from] -= nr;
++	lruvec->ce.nr_pages[to] += nr;
++	/* A linked folio's word is cleared only under lru_lock, so the tag holds. */
++	old = READ_ONCE(folio->cache_ext_state);
++	do {
++		VM_WARN_ON_ONCE_FOLIO(ce_home(old) != from, folio);
++		new = (old & ~CE_ID_MASK) | FIELD_PREP(CE_ID_MASK, to);
++	} while (!try_cmpxchg(&folio->cache_ext_state, &old, new));
++}
++
++/* Detach drain: to the hot end of the native inactive file list, with the word
++ * cleared in the same lock hold. Both lists count as LRU_INACTIVE_FILE and the
++ * folio's PG_active is clear, so the zone sizes don't change. A concurrent
++ * isolator that cleared PG_lru and waits for lru_lock then unlinks it through
++ * the native path, which matches this accounting.
++ */
++static void ce_to_native(struct lruvec *lruvec, struct folio *folio, unsigned int id)
++{
++	lruvec->ce.nr_pages[id] -= folio_nr_pages(folio);
++	WRITE_ONCE(folio->cache_ext_state, 0);
++	list_move(&folio->lru, &lruvec->lists[LRU_INACTIVE_FILE]);
++}
++
++/*
++ * After the sink took a folio: where putback links it if reclaim keeps it,
++ * list @home at the cold end if @cold (consumed by ce_lruvec_add). The folio
++ * is off every list and the sink owns it (PG_lru clear), and its old list's
++ * nr_pages was already debited, so only the word changes; the putback link
++ * credits @home. Caller holds lru_lock.
++ */
++static void ce_set_putback(struct folio *folio, unsigned int home, bool cold)
++{
++	unsigned long old = READ_ONCE(folio->cache_ext_state), new;
++
++	do {
++		if (!(old & CE_TAG))
++			return;
++		new = (old & ~(CE_ID_MASK | CE_INSERT_COLD)) | FIELD_PREP(CE_ID_MASK, home) |
++		      (cold ? CE_INSERT_COLD : 0);
++	} while (new != old && !try_cmpxchg(&folio->cache_ext_state, &old, new));
++}
++
++/******************************************************************************
++ * Sink
++ *****************************************************************************/
++
++/*
++ * Caller holds lruvec->lru_lock. Returns true if the folio left its list.
++ * The isolation step is isolate_lru_folios()'s: the folio_put() under lru_lock
++ * is safe for the same reason it is there: a failed folio_test_clear_lru()
++ * means another isolator holds a reference, so this one is never the last.
++ * NR_ISOLATED_FILE is not touched, as in the node backend's isolation.
++ */
++static bool ce_sink_take(struct ce_sink *s, struct lruvec *lruvec, struct folio *folio)
++{
++	switch (s->kind) {
++	case CE_SINK_ISOLATE:
++		if (!folio_try_get(folio))
++			return false;			/* being freed */
++		if (!folio_test_clear_lru(folio)) {
++			folio_put(folio);		/* another isolator owns it */
++			return false;
++		}
++		ce_lruvec_del(lruvec, folio);		/* nr_pages and zone size */
++		list_add(&folio->lru, s->out);
++		s->nr_taken += folio_nr_pages(folio);
++		s->nr_folios++;
++		return true;
++	}
++	return false;
++}
++
++/******************************************************************************
++ * Walker
++ *****************************************************************************/
++
++/* Same rules as cache_ext_list_node_consume_reclaim_deferred(), on bits 12/13. */
++static bool ce_consume_deferred(struct mem_cgroup *memcg, struct folio *folio)
++{
++	const unsigned long bits = CE_RECLAIM_DEFERRED | CE_RECENT_DEFERRED;
++	unsigned long old = READ_ONCE(folio->cache_ext_state);
++	long nr;
++
++	do {
++		if (!(old & CE_TAG) || !(old & bits))
++			return false;
++	} while (!try_cmpxchg(&folio->cache_ext_state, &old, old & ~bits));
++
++	nr = folio_nr_pages(folio);
++	if (old & CE_RECLAIM_DEFERRED) {
++		bool still = folio_test_dirty(folio) || folio_test_writeback(folio);
++
++		if (still) {
++			atomic64_add(nr, &memcg->cache_ext_reclaim_stats[
++					 CACHE_EXT_RECLAIM_deferred_still_dirty_pages]);
++			ce_word_or(&folio->cache_ext_state, CE_RECENT_DEFERRED);
++		} else {
++			atomic64_add(nr, &memcg->cache_ext_reclaim_stats[
++					 CACHE_EXT_RECLAIM_deferred_clean_pages]);
++		}
++		return still;
++	}
++	if (folio_test_dirty(folio) || folio_test_writeback(folio)) {
++		atomic64_add(nr, &memcg->cache_ext_reclaim_stats[
++				 CACHE_EXT_RECLAIM_deferred_revisit_still_dirty_pages]);
++		return true;
++	}
++	return false;
++}
++
++/* Fill the per-CPU view, call the policy, and add metadata changes back to
++ * the word as deltas, so a concurrent folio_accessed update is not lost.
++ * IRQs are off (lru_lock), so the per-CPU view can't be reused under us.
++ */
++static u64 ce_call_with_view(bpf_callback_t fn, u64 idx, struct folio *folio)
++{
++	struct cache_ext_list_node *view = this_cpu_ptr(&cache_ext_l1_view);
++	unsigned long w = READ_ONCE(folio->cache_ext_state);
++	s64 m0 = ce_meta(w, 0), m1 = ce_meta(w, 1);
++	s64 d0, d1;
++	u64 ret;
++
++	memset(view, 0, sizeof(*view));
++	view->folio = folio;
++	view->metadata[0] = (u64)m0;
++	view->metadata[1] = (u64)m1;
++	ret = fn(idx, (u64)(unsigned long)view, 0, 0, 0);
++	d0 = (s64)view->metadata[0] - m0;
++	d1 = (s64)view->metadata[1] - m1;
++	if (d0 || d1)
++		ce_meta_add2(folio, d0, d1);
++	return ret;
++}
++
++/*
++ * Same contract as cache_ext_list_iterate_extended() (mm/cache_ext_ds.c):
++ * walk from the cold end, at most CE_MAX_ITER + 1 callbacks, stop after the
++ * folio that was hottest when the walk began, deferred check before the
++ * callback, same counters and return codes. EVICT goes to the call's sink in
++ * the same lock hold.
++ *
++ * On the node backend EVICT moves the node per evict_list/evict_mode at once,
++ * and a folio that reclaim keeps stays there. Here the folio leaves the list,
++ * so the walker records that place in the word and putback links it there:
++ * evict_list, at the hot end for ITERATE_TAIL, at the cold end for
++ * ITERATE_HEAD and for SKIP ("in place" no longer exists; candidates come from
++ * the cold end).
++ *
++ * to[] = target ids for continue, retry, deferred and evict.
++ */
++static int ce_walk(struct cache_ext_l1_call *call, unsigned int id, bpf_callback_t fn,
++		   struct cache_ext_iterate_opts *opts, const unsigned int to[4],
++		   bool check_deferred)
++{
++	struct lruvec *lruvec = call->lruvec;
++	struct list_head *head = &lruvec->ce.lists[id];
++	struct folio *folio, *prev, *stop;
++	struct cache_ext_eviction_ctx *ctx = &call->ctx;
++	int ret = CACHE_EXT_DONE_ITER;
++	u64 iter = 0, cb_ret;
++
++	spin_lock_irq(&lruvec->lru_lock);
++	call->in_walk = true;
++	if (list_empty(head))
++		goto out;
++	stop = list_first_entry(head, struct folio, lru);
++	/* The _safe walk saves the next-hotter folio before the callback, so the
++	 * current folio may move to either end, to another list or off the list;
++	 * nothing else changes the list while lru_lock is held.
++	 */
++	list_for_each_entry_safe_reverse(folio, prev, head, lru) {
++		bool reached_stop = folio == stop;
++
++		if (iter > CE_MAX_ITER) {
++			ret = CACHE_EXT_MAX_ITER_REACHED;
++			break;
++		}
++		if (check_deferred && ce_consume_deferred(call->memcg, folio)) {
++			ce_move(lruvec, folio, id, to[2], opts->deferred_mode);
++			opts->nr_folios_deferred++;
++			iter++;
++			if (reached_stop)
++				break;
++			continue;
++		}
++
++		cb_ret = ce_call_with_view(fn, iter, folio);
++		iter++;
++
++		switch (cb_ret) {
++		case CACHE_EXT_CONTINUE_ITER:
++			ce_move(lruvec, folio, id, to[0], opts->continue_mode);
++			opts->nr_folios_continue++;
++			break;
++		case CACHE_EXT_RETRY_LATER:
++			ce_move(lruvec, folio, id, to[1], opts->retry_mode);
++			opts->nr_folios_retry++;
++			break;
++		case CACHE_EXT_STOP_ITER:
++			ret = CACHE_EXT_DONE_ITER;
++			goto out;
++		case CACHE_EXT_EVICT_NODE:
++			if (unlikely(!call->sink)) {
++				ret = -EINVAL;		/* this caller may not evict */
++				goto out;
++			}
++			/* BPF can write the ctx; never index past the array. */
++			if (ctx->nr_folios_to_evict >= ARRAY_SIZE(ctx->folios_to_evict)) {
++				ret = CACHE_EXT_EVICT_ARRAY_FILLED;
++				goto out;
++			}
++			if (!ce_sink_take(call->sink, lruvec, folio))
++				break;			/* being freed, or another isolator has it */
++			ce_set_putback(folio, to[3], opts->evict_mode != CACHE_EXT_ITERATE_TAIL);
++			ctx->folios_to_evict[ctx->nr_folios_to_evict++] = folio;
++			opts->nr_folios_evict++;
++			if (cache_ext_evict_ctx_full(ctx)) {
++				ret = CACHE_EXT_EVICT_ARRAY_FILLED;
++				goto out;
++			}
++			break;
++		default:
++			pr_warn_once("cache_ext: Unknown iterate return code\n");
++			goto out;
++		}
++		if (reached_stop)
++			break;
++	}
++out:
++	call->in_walk = false;
++	spin_unlock_irq(&lruvec->lru_lock);
++	return ret;
++}
++
++/* list_iterate_extended (extended) and list_iterate (every mode SKIP, no
++ * deferred check) on the lruvec backend. Only inside evict_folios: the ctx must
++ * be this CPU's active call. That rejects a NULL ctx and any ctx outside the
++ * running evict_folios call, including one rebuilt from an older call's handle;
++ * the current call's ctx rebuilt from its own handle is the same pointer.
++ */
++int cache_ext_l1_iterate(struct mem_cgroup *memcg, u64 list, void *iter_fn,
++			 struct cache_ext_iterate_opts *opts,
++			 struct cache_ext_eviction_ctx *ctx, bool extended)
++{
++	struct cache_ext_l1_call *call = this_cpu_read(cache_ext_l1_active);
++	struct cache_ext_iterate_opts skip = {};
++	struct cache_ext_ds_registry *reg;
++	unsigned int to[4];
++	int id, t;
++
++	if (!call || !ctx || ctx != &call->ctx || call->memcg != memcg)
++		return -EINVAL;
++	if (call->in_walk)
++		return -EDEADLK;		/* a callback must not walk again */
++	if (!extended)
++		opts = &skip;
++	if (!cache_ext_validate_iterate_opts(opts))
++		return -1;
++	if (cache_ext_evict_ctx_full(ctx))
++		return CACHE_EXT_EVICT_ARRAY_FILLED;
++
++	reg = cache_ext_ds_registry_from_memcg(memcg);
++	id = ce_handle_id(reg, list);
++	if (id < 0)
++		return -1;
++	t = ce_target_id(reg, opts->continue_list, id);
++	if (t < 0)
++		return -1;
++	to[0] = t;
++	t = ce_target_id(reg, opts->retry_list, id);
++	if (t < 0)
++		return -1;
++	to[1] = t;
++	t = ce_target_id(reg, opts->deferred_list, id);
++	if (t < 0)
++		return -1;
++	to[2] = t;
++	t = ce_target_id(reg, opts->evict_list, id);
++	if (t < 0)
++		return -1;
++	to[3] = t;			/* where a folio that reclaim keeps goes back */
++
++	return ce_walk(call, id, (bpf_callback_t)iter_fn, opts, to, extended);
++}
++
++/* list_del on the lruvec backend: the folio leaves its policy list for the
++ * native inactive list and loses its word. Takes LRU ownership the native way
++ * (reference, then PG_lru), so it returns -EBUSY while another isolator owns
++ * the folio or before it reaches an LRU. The list kfuncs are also open to
++ * TRACING and SYSCALL programs, which can run where this CPU already holds
++ * lru_lock, so the lock is only tried: -EBUSY when it is busy.
++ */
++int cache_ext_l1_list_del(struct folio *folio)
++{
++	struct cache_ext_l1_call *call = this_cpu_read(cache_ext_l1_active);
++	struct lruvec *lruvec;
++	unsigned long flags;
++
++	if (call && call->in_walk)
++		return -EDEADLK;		/* the walker holds lru_lock */
++	if (!(READ_ONCE(folio->cache_ext_state) & CE_TAG))
++		return -ENOENT;
++	if (!folio_try_get(folio))
++		return -ENOENT;
++	if (!folio_test_clear_lru(folio)) {
++		folio_put(folio);
++		return -EBUSY;
++	}
++	/* PG_lru clear and a reference held: the folio's memcg can't change. */
++	lruvec = folio_lruvec(folio);
++	if (!spin_trylock_irqsave(&lruvec->lru_lock, flags)) {
++		folio_set_lru(folio);		/* never left its list */
++		folio_put(folio);
++		return -EBUSY;
++	}
++	lruvec_del_folio(lruvec, folio);
++	WRITE_ONCE(folio->cache_ext_state, 0);
++	lruvec_add_folio(lruvec, folio);
++	folio_set_lru(folio);
++	unlock_page_lruvec_irqrestore(lruvec, flags);
++	folio_put(folio);
++	return 0;
++}
++
++/******************************************************************************
++ * Reclaim
++ *****************************************************************************/
++
++/*
++ * Replaces the node backend's pin loop for one cache_ext reclaim invocation.
++ * The pages the sink takes stay on this function's list and always go to
++ * reclaim_pages_with_stats(), whatever the program returned: they hold a
++ * reference and have PG_lru clear.
++ */
++unsigned long cache_ext_l1_reclaim(struct lruvec *lruvec, unsigned long request,
++				   struct cache_ext_ops *ops,
++				   struct cache_ext_reclaim_stats *stats,
++				   struct scan_control *sc)
++{
++	LIST_HEAD(isolated);
++	struct ce_sink sink = { .kind = CE_SINK_ISOLATE, .out = &isolated };
++	struct cache_ext_l1_call call = {
++		.lruvec = lruvec, .memcg = lruvec_memcg(lruvec), .sink = &sink,
++	};
++	struct reclaim_stat rstat = {};
++	unsigned long reclaimed = 0;
++
++	while (request > 0) {
++		unsigned long batch = min_t(unsigned long, 32, request);
++		unsigned long folios_before = sink.nr_folios;
++		unsigned long pages_before = sink.nr_taken;
++		unsigned long folios, pages;
++
++		memset(&call.ctx, 0, sizeof(call.ctx));
++		call.ctx.request_nr_folios_to_evict = batch;
++
++		/* Preemption off, not only migration: a second reclaimer on this
++		 * CPU must not replace the active call while the program runs.
++		 * evict_folios programs are not sleepable.
++		 */
++		preempt_disable();
++		this_cpu_write(cache_ext_l1_active, &call);
++		ops->evict_folios(&call.ctx, call.memcg);
++		this_cpu_write(cache_ext_l1_active, NULL);
++		preempt_enable();
++
++		folios = sink.nr_folios - folios_before;
++		pages = sink.nr_taken - pages_before;
++		stats->count[CACHE_EXT_RECLAIM_requested_pages] += batch;
++		stats->count[CACHE_EXT_RECLAIM_returned_folios] += folios;
++		stats->count[CACHE_EXT_RECLAIM_returned_pages] += pages;
++		stats->count[CACHE_EXT_RECLAIM_submitted_folios] += folios;
++		stats->count[CACHE_EXT_RECLAIM_submitted_pages] += pages;
++		if (!folios)
++			stats->count[CACHE_EXT_RECLAIM_zero_return_calls]++;
++		if (folios < batch)
++			stats->count[CACHE_EXT_RECLAIM_short_return_calls]++;
++
++		reclaimed += reclaim_pages_with_stats(&isolated, stats, sc, &rstat);
++		request -= batch;
++	}
++	/* Managed folios are file folios: every taken page is a file page. */
++	cache_ext_reclaim_feedback(lruvec, sc, sink.nr_taken, sink.nr_taken, &rstat);
++	return reclaimed;
++}
++
++/*
++ * Plan §3.8.1: reclaim fell short and the lruvec has managed pages. Take up to
++ * @nr_to_scan folios from the cold ends of the policy lists, in proportion to
++ * each list's nr_pages, in batches of SWAP_CLUSTER_MAX, through the same
++ * isolate sink as policy evictions and with no BPF call. Stops at @nr_to_scan
++ * scanned or @goal reclaimed. Runs with or without a published policy
++ * (between unpublish and the end of the drain, too).
++ *
++ * As isolate_lru_folios() does: folios above @reclaim_idx are set aside and
++ * not counted; folios the sink refuses count as scanned. Both go back to the
++ * hot end of their list before lru_lock is dropped, so the next batch moves
++ * past them instead of rescanning them, and nr_pages never changes for them.
++ */
++unsigned long cache_ext_lruvec_fallback(struct lruvec *lruvec, unsigned long nr_to_scan,
++					unsigned long goal, int reclaim_idx,
++					struct scan_control *sc)
++{
++	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
++	struct cache_ext_reclaim_stats stats = {};
++	unsigned long scanned = 0, reclaimed = 0;
++	LIST_HEAD(isolated);
++	struct ce_sink sink = { .kind = CE_SINK_ISOLATE, .out = &isolated };
++
++	while (scanned < nr_to_scan && reclaimed < goal) {
++		unsigned long batch = min_t(unsigned long, nr_to_scan - scanned,
++					    SWAP_CLUSTER_MAX);
++		unsigned long total = 0, done = 0, taken = sink.nr_taken;
++		struct reclaim_stat rstat = {};
++		unsigned int id;
++
++		spin_lock_irq(&lruvec->lru_lock);
++		for (id = 1; id < CE_NR_LISTS; id++)
++			total += lruvec->ce.nr_pages[id];
++		for (id = 1; id < CE_NR_LISTS && total && done < batch; id++) {
++			unsigned long want = DIV_ROUND_UP(batch * lruvec->ce.nr_pages[id],
++							  total);
++			struct folio *folio, *prev;
++			LIST_HEAD(aside);
++
++			list_for_each_entry_safe_reverse(folio, prev, &lruvec->ce.lists[id], lru) {
++				if (!want || done >= batch)
++					break;
++				if ((int)folio_zonenum(folio) > reclaim_idx) {
++					list_move(&folio->lru, &aside);	/* not counted */
++					continue;
++				}
++				want--;
++				done++;
++				if (!ce_sink_take(&sink, lruvec, folio))
++					list_move(&folio->lru, &aside);
++			}
++			/* Still linked on list id as far as nr_pages and the zone sizes go. */
++			list_splice(&aside, &lruvec->ce.lists[id]);
++		}
++		spin_unlock_irq(&lruvec->lru_lock);
++		if (!done)
++			break;			/* no managed folios left */
++		scanned += done;
++		taken = sink.nr_taken - taken;
++		reclaimed += reclaim_pages_with_stats(&isolated, &stats, sc, &rstat);
++		/*
++		 * Per batch, as shrink_inactive_list() does per call of at most
++		 * SWAP_CLUSTER_MAX: wake the flushers when every page this batch
++		 * took was dirty and not queued for I/O, and add the batch to sc->nr
++		 * for shrink_node()'s writeback throttling.
++		 */
++		if (taken)
++			cache_ext_reclaim_feedback(lruvec, sc, taken, taken, &rstat);
++		cond_resched();
++	}
++
++	if (scanned && memcg) {
++		atomic64_add(scanned, &memcg->cache_ext_reclaim_stats[
++				 CACHE_EXT_RECLAIM_forced_scanned]);
++		atomic64_add(reclaimed, &memcg->cache_ext_reclaim_stats[
++				 CACHE_EXT_RECLAIM_forced_pages]);
++	}
++	return reclaimed;
++}
++
++/******************************************************************************
++ * Attach and detach (mm/cache_ext.c)
++ *****************************************************************************/
++
++static struct lruvec *ce_node_lruvec(struct mem_cgroup *memcg, int nid)
++{
++	return &memcg->nodeinfo[nid]->lruvec;
++}
++
++/* Before ops->init: lists must be empty (the last detach drained them). */
++int cache_ext_lruvec_prepare(struct mem_cgroup *memcg, u64 generation)
++{
++	int nid, ret = 0;
++
++	for_each_node(nid) {
++		struct lruvec *lruvec = ce_node_lruvec(memcg, nid);
++		unsigned int id;
++
++		spin_lock_irq(&lruvec->lru_lock);
++		for (id = 1; id < CE_NR_LISTS; id++) {
++			if (WARN_ON_ONCE(!list_empty(&lruvec->ce.lists[id]) ||
++					 lruvec->ce.nr_pages[id]))
++				ret = -EBUSY;
++		}
++		if (!ret) {
++			lruvec->ce.enabled = false;
++			lruvec->ce.epoch = (u8)generation;
++		}
++		spin_unlock_irq(&lruvec->lru_lock);
++		if (ret)
++			break;
++	}
++	return ret;
++}
++
++/* After ops->init succeeded, before the ops pointer is published. */
++void cache_ext_lruvec_enable(struct mem_cgroup *memcg)
++{
++	int nid;
++
++	for_each_node(nid) {
++		struct lruvec *lruvec = ce_node_lruvec(memcg, nid);
++
++		spin_lock_irq(&lruvec->lru_lock);
++		lruvec->ce.enabled = true;
++		spin_unlock_irq(&lruvec->lru_lock);
++	}
++}
++
++#ifdef CONFIG_DEBUG_VM
++#define CE_DRAIN_CHECK_MAX 65536	/* folios per file list; bounds the IRQs-off walk */
++
++/* Debug build: tagged words left on the native file lists after a drain
++ * (expect 0). Checks the hot end of each list, where the drain put its folios,
++ * up to CE_DRAIN_CHECK_MAX folios; *checked says how many were looked at.
++ */
++static unsigned long ce_count_tagged_native(struct lruvec *lruvec, unsigned long *checked)
++{
++	static const enum lru_list file_lrus[] = { LRU_INACTIVE_FILE, LRU_ACTIVE_FILE };
++	unsigned long n = 0, seen;
++	struct folio *folio;
++	int i;
++
++	*checked = 0;
++	for (i = 0; i < ARRAY_SIZE(file_lrus); i++) {
++		seen = 0;
++		spin_lock_irq(&lruvec->lru_lock);
++		list_for_each_entry(folio, &lruvec->lists[file_lrus[i]], lru) {
++			if (++seen > CE_DRAIN_CHECK_MAX)
++				break;
++			if (READ_ONCE(folio->cache_ext_state) & CE_TAG)
++				n++;
++		}
++		spin_unlock_irq(&lruvec->lru_lock);
++		*checked += min_t(unsigned long, seen, CE_DRAIN_CHECK_MAX);
++	}
++	return n;
++}
++#endif
++
++/*
++ * From bpf_cache_ext_unreg(), after the ops were unpublished and
++ * synchronize_srcu(): no evict_folios or folio_added is running. Process
++ * context; may sleep between batches.
++ *
++ * Moving the coldest folio first, each to the head, leaves the moved folios in
++ * policy order ahead of the folios already on the native list. Each word is
++ * cleared in the same lock hold as its move (proposal §3 item 4). Folios
++ * isolated meanwhile see enabled == false at putback and go native with a
++ * cleared word. Reclaim during the drain reaches the remaining managed folios
++ * through cache_ext_lruvec_fallback().
++ */
++void cache_ext_lruvec_drain(struct mem_cgroup *memcg)
++{
++	int nid;
++
++	for_each_node(nid) {
++		struct lruvec *lruvec = ce_node_lruvec(memcg, nid);
++		unsigned long moved = 0;
++		unsigned int id, n;
++
++		spin_lock_irq(&lruvec->lru_lock);
++		lruvec->ce.enabled = false;	/* new links and putbacks go native */
++		spin_unlock_irq(&lruvec->lru_lock);
++
++		for (id = 1; id < CE_NR_LISTS; id++) {
++			bool more;
++
++			do {
++				spin_lock_irq(&lruvec->lru_lock);
++				for (n = 0; n < 256 && !list_empty(&lruvec->ce.lists[id]); n++)
++					ce_to_native(lruvec,
++						     list_last_entry(&lruvec->ce.lists[id],
++								     struct folio, lru),
++						     id);
++				moved += n;
++				more = !list_empty(&lruvec->ce.lists[id]);
++				if (!more)
++					WARN_ON_ONCE(lruvec->ce.nr_pages[id]);
++				spin_unlock_irq(&lruvec->lru_lock);
++				cond_resched();
++			} while (more);
++		}
++#ifdef CONFIG_DEBUG_VM
++		{
++			unsigned long checked;
++			unsigned long left = ce_count_tagged_native(lruvec, &checked);
++
++			pr_info("cache_ext L1 drain: memcg=%llu nid=%d moved=%lu tagged_left=%lu checked=%lu\n",
++				cgroup_id(memcg->css.cgroup), nid, moved, left, checked);
++			if (left)
++				pr_warn("cache_ext L1 drain check FAILED: %lu tagged words on native lists\n",
++					left);
++		}
++#else
++		pr_info("cache_ext L1 drain: memcg=%llu nid=%d moved=%lu\n",
++			cgroup_id(memcg->css.cgroup), nid, moved);
++#endif
++	}
++}
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1006,8 +1006,11 @@
+ 		goto error;
+ 
+ 	memcg = folio_memcg(folio);
+-	/* cache_ext: Maintain the node binding. */
+-	if (memcg && memcg->cache_ext_valid)
++	/* cache_ext: Maintain the node binding. The lruvec backend (L1) keeps
++	 * its state in the folio and needs no node.
++	 */
++	if (memcg && memcg->cache_ext_valid &&
++	    cache_ext_memcg_backend(memcg) != CACHE_EXT_BACKEND_LRUVEC)
+ 		valid_folios_add(folio);
+ 	/* cache_ext: folio_added hook */
+ 	if (memcg && rcu_access_pointer(memcg->css.cgroup->bpf.cache_ext_ops)) {
+@@ -1025,8 +1028,16 @@
+ 							       &refault_distance);
+ 			if (for_write)
+ 				refault_flags |= CACHE_EXT_REFAULT_WRITE;
++			/* cache_ext L1: admission is allowed only here, before
++			 * folio_add_lru(), so lru_add_fn sees the final state
++			 * word. The marker names the folio being added.
++			 */
++			preempt_disable();
++			this_cpu_write(cache_ext_l1_adding, folio);
+ 			pcext_ops->folio_added(folio, refault_distance,
+ 					       refault_flags);
++			this_cpu_write(cache_ext_l1_adding, NULL);
++			preempt_enable();
+ 		}
+ 		srcu_read_unlock(&cache_ext_srcu, cache_ext_idx);
+ 	}
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -2385,6 +2385,8 @@
+ 	VM_BUG_ON_PAGE(PageCompound(tail), head);
+ 	VM_BUG_ON_PAGE(PageLRU(tail), head);
+ 	lockdep_assert_held(&lruvec->lru_lock);
++	/* cache_ext L1 never links a large folio, so a managed head can't split here. */
++	VM_WARN_ON_ONCE(ce_home(READ_ONCE(page_folio(head)->cache_ext_state)));
+ 
+ 	if (list) {
+ 		/* page reclaim is reclaiming a huge page */
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -805,6 +805,18 @@
+ 
+ extern void set_pageblock_order(void);
+ unsigned long reclaim_pages(struct list_head *folio_list);
++/* cache_ext: shared by the node and lruvec backends (mm/cache_ext_lruvec.c). */
++struct scan_control;
++struct reclaim_stat;
++struct cache_ext_reclaim_stats;
++unsigned long reclaim_pages_with_stats(struct list_head *folio_list,
++				       struct cache_ext_reclaim_stats *stats,
++				       struct scan_control *sc,
++				       struct reclaim_stat *stat);
++void cache_ext_reclaim_feedback(struct lruvec *lruvec, struct scan_control *sc,
++				unsigned long nr_taken_pages,
++				unsigned long nr_file_taken_pages,
++				struct reclaim_stat *total_reclaim_stat);
+ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
+ 					    struct list_head *folio_list);
+ /* The ALLOC_WMARK bits are used as an index to zone->watermark */
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -404,7 +404,7 @@
+ 	 * the interval after xa_lock/inode lock are dropped.
+ 	 */
+ 	rcu_read_lock();
+-	node = READ_ONCE(folio->cache_ext_node);
++	node = cache_ext_folio_node(folio);	/* a state word is "no node" */
+ 	if (!node)
+ 		goto out_rcu;
+ 
+@@ -482,7 +482,7 @@
+ 	if (!folio)
+ 		return false;
+ 
+-	node = READ_ONCE(folio->cache_ext_node);
++	node = cache_ext_folio_node(folio);	/* a state word is "no node" */
+ 	if (!node)
+ 		return false;
+ 	if (cache_ext_list_node_removed(node) || cache_ext_list_node_freed(node))
+@@ -5588,6 +5588,7 @@
+ 	for (i = 0; i < CACHE_EXT_RECLAIM_NR_STATS; i++)
+ 		atomic64_set(&memcg->cache_ext_reclaim_stats[i], 0);
+ 	atomic64_set(&memcg->cache_ext_node_alloc_fail_folios, 0);
++	atomic64_set(&memcg->cache_ext_node_api_calls, 0);
+ 
+ 	memcg->id.id = idr_alloc(&mem_cgroup_idr, NULL,
+ 				 1, MEM_CGROUP_ID_MAX + 1, GFP_KERNEL);
+@@ -6929,7 +6930,8 @@
+ 		CACHE_EXT_RECLAIM_STATS(CACHE_EXT_RECLAIM_NAME)
+ #undef CACHE_EXT_RECLAIM_NAME
+ 	};
+-	int i;
++	unsigned long l1_managed = 0;
++	int i, nid;
+ 
+ 	/* Concurrent batches may publish between reads; use interval deltas. */
+ 	for (i = 0; i < CACHE_EXT_RECLAIM_NR_STATS; i++)
+@@ -6937,6 +6939,12 @@
+ 			   (unsigned long long)atomic64_read(&memcg->cache_ext_reclaim_stats[i]));
+ 	seq_printf(m, "node_alloc_fail_folios %llu\n",
+ 		   (unsigned long long)atomic64_read(&memcg->cache_ext_node_alloc_fail_folios));
++	seq_printf(m, "node_api_calls %llu\n",
++		   (unsigned long long)atomic64_read(&memcg->cache_ext_node_api_calls));
++	/* cache_ext L1: folios on the policy lists now (unlocked estimate). */
++	for_each_node(nid)
++		l1_managed += cache_ext_lruvec_managed(&memcg->nodeinfo[nid]->lruvec.ce);
++	seq_printf(m, "l1_managed_pages %lu\n", l1_managed);
+ 	return 0;
+ }
+ 
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -562,6 +562,11 @@
+ 		folio_set_referenced(newfolio);
+ 	if (folio_test_uptodate(folio))
+ 		folio_mark_uptodate(newfolio);
++	/* cache_ext L1: the destination joins the source's home list at putback.
++	 * An update that reaches the source after this copy is lost.
++	 */
++	if (READ_ONCE(folio->cache_ext_state) & CE_TAG)
++		WRITE_ONCE(newfolio->cache_ext_state, READ_ONCE(folio->cache_ext_state));
+ 	if (folio_test_clear_active(folio)) {
+ 		VM_BUG_ON_FOLIO(folio_test_unevictable(folio), folio);
+ 		folio_set_active(newfolio);
+--- a/mm/mmzone.c
++++ b/mm/mmzone.c
+@@ -89,6 +89,7 @@
+ 	 */
+ 	list_del(&lruvec->lists[LRU_UNEVICTABLE]);
+ 
++	cache_ext_lruvec_init(&lruvec->ce);
+ 	lru_gen_init_lruvec(lruvec);
+ }
+ 
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1084,6 +1084,12 @@
+ 	trace_mm_page_free(page, order);
+ 	kmsan_free_page(page, order);
+ 
++	/* cache_ext L1: a freed page must not carry a state word into its next
++	 * use. Node pointers are left to the node backend, as before.
++	 */
++	if (unlikely(READ_ONCE(page->cache_ext_state) & CE_TAG))
++		page->cache_ext_state = 0;
++
+ 	if (unlikely(PageHWPoison(page)) && !order) {
+ 		/*
+ 		 * Do not let hwpoison pages hit pcplists/buddy
+--- a/mm/swap.c
++++ b/mm/swap.c
+@@ -477,6 +477,20 @@
+ 		return;
+ 	}
+ 
++	/*
++	 * cache_ext L1: the policy owns the order of a managed folio. No
++	 * activation, which would move it to the hot end of its policy list,
++	 * and no workingset_activation(): the C1 clock does not count these
++	 * accesses (plan §3.11, Q2).
++	 */
++	if (ce_home(READ_ONCE(folio->cache_ext_state))) {
++		if (!folio_test_referenced(folio))
++			folio_set_referenced(folio);
++		if (folio_test_idle(folio))
++			folio_clear_idle(folio);
++		return;
++	}
++
+ 	if (!folio_test_referenced(folio)) {
+ 		folio_set_referenced(folio);
+ 	} else if (folio_test_unevictable(folio)) {
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2330,7 +2330,8 @@
+      */
+     if (sc->cache_ext_stats)
+     {
+-      struct cache_ext_list_node* node = READ_ONCE(folio->cache_ext_node);
++      /* A state word (cache_ext L1) reads as no node here. */
++      struct cache_ext_list_node* node = cache_ext_folio_node(folio);
+ 
+       sc->cache_ext_stats->count[keep_reason] += folio_nr_pages(folio);
+       if (node && READ_ONCE(node->folio) == folio &&
+@@ -2343,6 +2344,15 @@
+         sc->cache_ext_stats->count[CACHE_EXT_RECLAIM_deferred_marked_pages] +=
+             folio_nr_pages(folio);
+       }
++      else if (!node &&
++               cache_ext_keep_reason_is_writeback_related(keep_reason) &&
++               (folio_test_dirty(folio) || folio_test_writeback(folio)) &&
++               cache_ext_folio_mark_reclaim_deferred(folio))
++      {
++        /* cache_ext L1: the same mark, as bit 12 of the state word. */
++        sc->cache_ext_stats->count[CACHE_EXT_RECLAIM_deferred_marked_pages] +=
++            folio_nr_pages(folio);
++      }
+     }
+     list_add(&folio->lru, &ret_folios);
+     VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
+@@ -3065,10 +3075,11 @@
+   return nr_reclaimed;
+ }
+ 
+-static unsigned long reclaim_pages_with_stats(struct list_head* folio_list,
+-                                               struct cache_ext_reclaim_stats* stats,
+-                                               struct scan_control* sc,
+-                                               struct reclaim_stat* stat)
++/* Also called by the cache_ext lruvec backend (mm/cache_ext_lruvec.c). */
++unsigned long reclaim_pages_with_stats(struct list_head* folio_list,
++                                       struct cache_ext_reclaim_stats* stats,
++                                       struct scan_control* sc,
++                                       struct reclaim_stat* stat)
+ {
+   int nid;
+   unsigned int nr_reclaimed = 0;
+@@ -6720,6 +6731,36 @@
+  * cache_ext *************************************************************
+  *****************************************************************************/
+ 
++/*
++ * Mirror shrink_inactive_list()'s dirty/writeback feedback.  Wake the
++ * flushers at most once per cache_ext reclaim invocation when every page
++ * actually isolated by cache_ext was dirty and not yet queued for I/O.
++ * Shared by both cache_ext backends; moved here unchanged from
++ * __cache_ext_isolate_and_reclaim() because writeback_throttling_sane() is
++ * private to this file.
++ */
++void cache_ext_reclaim_feedback(struct lruvec* lruvec, struct scan_control* sc,
++                                unsigned long nr_taken_pages,
++                                unsigned long nr_file_taken_pages,
++                                struct reclaim_stat* total_reclaim_stat)
++{
++  if (nr_taken_pages &&
++      total_reclaim_stat->nr_unqueued_dirty == nr_taken_pages)
++  {
++    wakeup_flusher_threads(WB_REASON_VMSCAN);
++    if (!writeback_throttling_sane(sc))
++      reclaim_throttle(lruvec_pgdat(lruvec), VMSCAN_THROTTLE_WRITEBACK);
++  }
++
++  sc->nr.dirty += total_reclaim_stat->nr_dirty;
++  sc->nr.congested += total_reclaim_stat->nr_congested;
++  sc->nr.unqueued_dirty += total_reclaim_stat->nr_unqueued_dirty;
++  sc->nr.writeback += total_reclaim_stat->nr_writeback;
++  sc->nr.immediate += total_reclaim_stat->nr_immediate;
++  sc->nr.taken += nr_taken_pages;
++  sc->nr.file_taken += nr_file_taken_pages;
++}
++
+ /* Caller owns an ordinary candidate pin: its folio reference keeps this folio
+  * alive and its node pin excludes migration rebinding through isolation.
+  * Success transfers that existing reference to the native reclaim list;
+@@ -6881,26 +6922,8 @@
+   pr_debug("cache_ext: Reclaimed %lu pages\n", nr_reclaimed);
+   // TODO: Add some watchdog mechanism. If the hook is not performing adequetely, skip it.
+ free:
+-  /*
+-   * Mirror shrink_inactive_list()'s dirty/writeback feedback.  Wake the
+-   * flushers at most once per cache_ext reclaim invocation when every page
+-   * actually isolated by cache_ext was dirty and not yet queued for I/O.
+-   */
+-  if (nr_taken_pages &&
+-      total_reclaim_stat.nr_unqueued_dirty == nr_taken_pages)
+-  {
+-    wakeup_flusher_threads(WB_REASON_VMSCAN);
+-    if (!writeback_throttling_sane(sc))
+-      reclaim_throttle(lruvec_pgdat(lruvec), VMSCAN_THROTTLE_WRITEBACK);
+-  }
+-
+-  sc->nr.dirty += total_reclaim_stat.nr_dirty;
+-  sc->nr.congested += total_reclaim_stat.nr_congested;
+-  sc->nr.unqueued_dirty += total_reclaim_stat.nr_unqueued_dirty;
+-  sc->nr.writeback += total_reclaim_stat.nr_writeback;
+-  sc->nr.immediate += total_reclaim_stat.nr_immediate;
+-  sc->nr.taken += nr_taken_pages;
+-  sc->nr.file_taken += nr_file_taken_pages;
++  cache_ext_reclaim_feedback(lruvec, sc, nr_taken_pages, nr_file_taken_pages,
++                             &total_reclaim_stat);
+ 
+   return nr_reclaimed;
+ }
+@@ -6929,8 +6952,13 @@
+     struct cache_ext_reclaim_stats stats = { };
+     unsigned long reclaimed;
+ 
+-    reclaimed = __cache_ext_isolate_and_reclaim(lruvec, nr_to_evict,
+-                                                pcext_ops, &stats, sc);
++    /* cache_ext L1: lruvec-backend lists, isolated in the walk. */
++    if (cache_ext_memcg_backend(memcg) == CACHE_EXT_BACKEND_LRUVEC)
++      reclaimed = cache_ext_l1_reclaim(lruvec, nr_to_evict, pcext_ops,
++                                       &stats, sc);
++    else
++      reclaimed = __cache_ext_isolate_and_reclaim(lruvec, nr_to_evict,
++                                                  pcext_ops, &stats, sc);
+     stats.count[CACHE_EXT_RECLAIM_calls] = 1;
+     stats.count[CACHE_EXT_RECLAIM_reclaimed_pages] = reclaimed;
+     for (int i = 0; i < CACHE_EXT_RECLAIM_NR_STATS; i++)
+@@ -7066,6 +7094,29 @@
+     atomic64_add(file_scan_budget, &lruvec_memcg(lruvec)->
+                  cache_ext_reclaim_stats[CACHE_EXT_RECLAIM_fallback_scan_pages]);
+   }
++
++  /*
++   * cache_ext L1: managed pages sit on the policy lists, invisible to the
++   * native loop. When the goal is not met, give the policy lists their share
++   * of the inactive-file budget (plan §3.8.1). Outside the block above: it
++   * must also run when no policy is published (detach drain in progress).
++   */
++  {
++    unsigned long managed = cache_ext_lruvec_managed(&lruvec->ce);
++
++    if (managed && nr[LRU_INACTIVE_FILE] && nr_reclaimed < nr_to_reclaim)
++    {
++      unsigned long total = lruvec_lru_size(lruvec, LRU_INACTIVE_FILE,
++                                            sc->reclaim_idx);
++      unsigned long share = mult_frac(nr[LRU_INACTIVE_FILE],
++                                      min(managed, total), max(total, 1UL));
++
++      nr[LRU_INACTIVE_FILE] -= share;
++      nr_reclaimed += cache_ext_lruvec_fallback(lruvec, share,
++                                                nr_to_reclaim - nr_reclaimed,
++                                                sc->reclaim_idx, sc);
++    }
++  }
+   /***********************************************************************/
+ 
+   while (nr[LRU_INACTIVE_ANON] || nr[LRU_ACTIVE_FILE] ||

@@ -4,7 +4,9 @@ import logging
 import os
 import re
 import subprocess
+from tempfile import NamedTemporaryFile
 from time import sleep
+from ruamel.yaml import YAML
 from typing import Dict, List
 
 import psutil
@@ -173,6 +175,8 @@ class TwitterTraceBenchmark(BenchmarkFramework):
     def add_arguments(self, parser: argparse.ArgumentParser):
         parser.add_argument("--leveldb-io-log", default=None,
                             help="New per-stage completed-op and cgroup snapshot JSONL path")
+        parser.add_argument("--host-snapshots", action="store_true",
+                            help="Follow Trace boundaries and sample the host through Trace end")
         parser.add_argument(
             "--leveldb-db", type=str, required=True,
             help="Specify the directory to watch for cache_ext",
@@ -213,9 +217,11 @@ class TwitterTraceBenchmark(BenchmarkFramework):
             "--baseline-cgroup", type=str, default=DEFAULT_BASELINE_CGROUP,
             help=f"Name of the baseline cgroup. Default: {DEFAULT_BASELINE_CGROUP}.",
         )
+        parser.add_argument("--workers", type=int, default=2,
+                            help="My-YCSB worker threads, independent of CPU affinity")
         parser.add_argument(
-            "--runtime-seconds", type=int, default=240,
-            help="Trace benchmark runtime_seconds written into the workload YAML. Default: 240.",
+            "--runtime-seconds", type=int, default=1800,
+            help="Trace benchmark runtime_seconds written into the workload YAML. Default: 1800.",
         )
         parser.add_argument(
             "--warmup-runtime-seconds", type=int, default=45,
@@ -238,6 +244,9 @@ class TwitterTraceBenchmark(BenchmarkFramework):
 
     def generate_configs(self, configs: List[Dict]) -> List[Dict]:
         configs = add_config_option("enable_mmap", [False], configs)
+        if self.args.workers < 1:
+            raise ValueError("--workers must be a positive integer")
+        configs = add_config_option("workers", [self.args.workers], configs)
         configs = add_config_option("runtime_seconds", [self.args.runtime_seconds], configs)
         configs = add_config_option(
             "warmup_runtime_seconds", [self.args.warmup_runtime_seconds], configs
@@ -278,6 +287,8 @@ class TwitterTraceBenchmark(BenchmarkFramework):
             "iteration", list(range(1, self.args.iterations + 1)), configs
         )
         configs = add_config_option("test_memory_snapshots", [bool(self.args.leveldb_io_log)], configs)
+        if self.args.host_snapshots and not self.args.leveldb_io_log:
+            raise ValueError("--host-snapshots requires --leveldb-io-log")
         if self.args.leveldb_io_log:
             if len(configs) != 1:
                 raise ValueError("--leveldb-io-log requires a single benchmark configuration")
@@ -344,6 +355,15 @@ class TwitterTraceBenchmark(BenchmarkFramework):
             recreate_baseline_cgroup(cgroup=config["cgroup_name"], limit_in_bytes=cgroup_size)
 
     def before_benchmark(self, config):
+        device = os.stat(self.args.leveldb_temp_db).st_dev
+        config['db_device'] = f'{os.major(device)}:{os.minor(device)}'
+        config['host_snapshots'] = self.args.host_snapshots
+        if self.args.host_snapshots:
+            from twitter_host import TwitterHost
+            io_log = config['leveldb_io_log']
+            self.host = TwitterHost(io_log, io_log + '.host.jsonl')
+            self.host.start()
+            CLEANUP_TASKS.append(self.host.cancel)
         psutil.cpu_percent(percpu=True)
         self.pgfault_before = read_cgroup_pgfault(config["cgroup_name"])
 
@@ -358,14 +378,21 @@ class TwitterTraceBenchmark(BenchmarkFramework):
 
         trace_file_path = self._get_trace_file(config)
 
-        with edit_yaml_file(bench_file) as bench_config:
-            bench_config["leveldb"]["data_dir"] = leveldb_temp_db_dir
-            bench_config["workload"]["runtime_seconds"] = config["runtime_seconds"]
-            bench_config["workload"]["warmup_runtime_seconds"] = config[
-                "warmup_runtime_seconds"
-            ]
-            bench_config["workload"]["trace_file"] = trace_file_path
-            bench_config["workload"]["trace_limit_nr_op"] = config["trace_limit_nr_op"]
+        # Keep the patched My-YCSB YAML template intact across runs and restores.
+        yaml = YAML()
+        with open(bench_file) as source:
+            bench_config = yaml.load(source)
+        bench_config["leveldb"]["data_dir"] = leveldb_temp_db_dir
+        bench_config["workload"].update(
+            nr_thread=config["workers"], runtime_seconds=config["runtime_seconds"],
+            warmup_runtime_seconds=config["warmup_runtime_seconds"],
+            trace_file=trace_file_path, trace_limit_nr_op=config["trace_limit_nr_op"],
+        )
+        with NamedTemporaryFile(mode="w", dir=os.path.dirname(os.path.abspath(self.args.results_file)),
+                                prefix=config["benchmark"] + "-", suffix=".yaml", delete=False) as out:
+            yaml.dump(bench_config, out)
+            bench_file = out.name
+        config["workload_yaml"] = os.path.basename(bench_file)
         cmd = [
             "sudo",
             "cgexec",
@@ -393,6 +420,9 @@ class TwitterTraceBenchmark(BenchmarkFramework):
         return extra_envs
 
     def after_benchmark(self, config):
+        if self.args.host_snapshots:
+            self.host.close()
+            CLEANUP_TASKS.remove(self.host.cancel)
         self.cpu_usage = sum(psutil.cpu_percent(percpu=True)[:config["cpus"]])
         pgfault_after = read_cgroup_pgfault(config["cgroup_name"])
         self.pgfault = pgfault_after["pgfault"] - self.pgfault_before["pgfault"]

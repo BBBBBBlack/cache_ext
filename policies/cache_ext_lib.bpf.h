@@ -117,6 +117,25 @@ static __always_inline void __write_once_size(volatile void* p, void* res, int s
  */
 int bpf_cache_ext_list_add(u64 list, struct folio* folio) __ksym;
 int bpf_cache_ext_list_add_tail(u64 list, struct folio* folio) __ksym;
+/* Initialize metadata and publish generation atomically with admission.
+ * Caller reserves the list counter first and rolls it back on error.
+ */
+int bpf_cache_ext_list_admit_tail(u64 list, struct folio* folio, u64 generation,
+                                u64 metadata0, u64 metadata1) __ksym;
+u64 bpf_cache_ext_policy_generation(struct mem_cgroup* memcg) __ksym;
+/* Optional per-attachment exact-key FIFO history. init is sleepable.
+ * record: 0 on success; consume: 1 hit, 0 miss, negative error.
+ */
+int bpf_cache_ext_ghost_fifo_init(struct mem_cgroup* memcg, u32 capacity) __ksym;
+int bpf_cache_ext_ghost_fifo_consume_folio(struct folio* folio, u64 generation) __ksym;
+int bpf_cache_ext_ghost_fifo_record_ctx(struct cache_ext_evicted_ctx* ctx,
+                                     u32 index, u64 generation) __ksym;
+int bpf_cache_ext_ghost_fifo_record(struct folio* folio, u64 generation,
+                                  u64 key0, u64 key1) __ksym;
+int bpf_cache_ext_ghost_fifo_consume(struct folio* folio, u64 generation,
+                                   u64 key0, u64 key1) __ksym;
+struct cache_ext_list_node*
+bpf_cache_ext_folio_to_ready_node(struct folio* folio, u64 generation) __ksym;
 int bpf_cache_ext_list_del(struct folio* folio) __ksym;
 int bpf_cache_ext_list_move(u64 list, struct folio* folio, bool tail) __ksym;
 struct folio* bpf_cache_ext_list_pop(u64 list, bool tail) __ksym;

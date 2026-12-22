@@ -118,11 +118,7 @@ void BPF_STRUCT_OPS(fifo_folio_added, struct folio* folio)
   if (!is_folio_relevant(folio))
     return;
 
-  if (bpf_cache_ext_list_add_tail(main_list, folio))
-  {
-    bpf_printk("cache_ext: added: Failed to add folio to main_list\n");
-    return;
-  }
+  bpf_cache_ext_list_add_tail(main_list, folio);
 }
 
 SEC(".struct_ops.link")

@@ -12,10 +12,12 @@ TRACES="${TRACES:-src2_2}"             # WSS rows with locally available traces.
 REPETITIONS="${REPETITIONS:-1}"
 DATA_DIR="${DATA_DIR:-}"
 WSS_CSV="${WSS_CSV:-}"
-CGROUP_PCT="${CGROUP_PCT:-30}"
+CGROUP_PCT="${CGROUP_PCT:-50}"
 MAX_CGROUP_BYTES="${MAX_CGROUP_BYTES:-0}"
 RESULTS_DIR="${RESULTS_DIR:-}"
+APPEND_RESULTS="${APPEND_RESULTS:-false}"
 BACKING_ROOT="${BACKING_ROOT:-/root/data/blocks_backing}"
+BACKING_SEED_MODE="${BACKING_SEED_MODE:-auto}"
 TEST_MEMORY="${TEST_MEMORY:-true}"
 TEST_PERF="${TEST_PERF:-false}"     # Comma-separated: true,false for both rounds.
 PERF_MODE="${PERF_MODE:-record}"    # Only applies to test_perf=true.
@@ -33,9 +35,16 @@ Usage: a_total_single_policy_compare.sh [key=value ...]
   data_dir=/root/data/<dataset>  wss_csv=<data_dir>/<dataset>_wss.csv
   cgroup_pct=50                  max_cgroup_bytes=0
   results_dir=NEW_DIRECTORY      backing_root=/root/data/blocks_backing
+  append_results=false           true: append explicitly named, unstarted traces to an existing directory
   test_memory=true               memory_interval=1       max_events=0
   test_perf=false|true|true,false perf_mode=record|tracepoint|both
   skip_baseline=false
+  prepare=true fill_backing=false  # true: write/fsync full nonzero backing, check extents; no payload readback
+  backing_seed_mode=auto|refill    refill: no seed copy; requires prepare=true fill_backing=true
+  host_snapshots=false           host checkpoints + 1Hz for first 45s
+  cache_cleanup=backing          managed-file startup and post-arm cache hygiene
+  cpu=1 workers=1 replay_backend=native|python|legacy feeder_source=binary|raw
+  replay_dispatch=async|wave|pull replay_batch_size=32 (ignored in pull)
   mglru=off|keep                  # off is the default in the single runner
   dry_run=false
 Other replay options from a_single_policy_compare.sh are forwarded unchanged.
@@ -44,6 +53,7 @@ perf_mode applies ONLY to true/perf; false/no_perf always uses none.
 skip_baseline=true skips all baselines.
 With false, each trace/iteration/test_perf has ONE baseline shared across policies.
 Missing traces/loaders are skipped; no trace is fetched or deleted automatically.
+append_results=true requires traces=NAME,...; any selected existing trace or seed is an error.
 EOF
 }
 for arg in "$@"; do
@@ -53,18 +63,24 @@ for arg in "$@"; do
         repetitions=*) REPETITIONS=${arg#*=} ;; data_dir=*) DATA_DIR=${arg#*=} ;; wss_csv=*) WSS_CSV=${arg#*=} ;;
         cgroup_pct=*) CGROUP_PCT=${arg#*=} ;; max_cgroup_bytes=*) MAX_CGROUP_BYTES=${arg#*=} ;;
         results_dir=*) RESULTS_DIR=${arg#*=} ;; backing_root=*) BACKING_ROOT=${arg#*=} ;;
+        backing_seed_mode=*) BACKING_SEED_MODE=${arg#*=} ;;
+        append_results=*) APPEND_RESULTS=${arg#*=} ;;
         test_memory=*) TEST_MEMORY=${arg#*=} ;; memory_interval=*) MEMORY_INTERVAL=${arg#*=} ;;
         test_perf=*) TEST_PERF=${arg#*=} ;; perf_mode=*) PERF_MODE=${arg#*=} ;;
         skip_baseline=*) SKIP_BASELINE=${arg#*=} ;;
         perf_event=*|perf_frequency=*|perf_binary=*|perf_tracepoints=*) COMMON_ARGS+=("$arg") ;;
         max_events=*) MAX_EVENTS=${arg#*=} ;; dry_run=*) DRY_RUN=${arg#*=} ;;
-        prepare=*|allocate=*|scan_max_events=*|read_only=*|realtime=*|speedup=*|random_advice=*|fsync_at_end=*|cache_cleanup=*|cpu=*|swap_max=*|address_mode=*|block_size=*|segment_size=*|chunk_size=*|unknown_policy=*|policy_startup_seconds=*|cache_ext_cgroup=*|baseline_cgroup=*|wss_trace_column=*|wss_bytes_column=*|mglru=*) COMMON_ARGS+=("$arg") ;;
+        trace_cache_dir=*) COMMON_ARGS+=("$arg") ;;
+        feeder_diagnostics=*|host_snapshots=*) COMMON_ARGS+=("$arg") ;;
+        prepare=*|allocate=*|fill_backing=*|scan_max_events=*|read_only=*|realtime=*|speedup=*|random_advice=*|fsync_at_end=*|cache_cleanup=*|cpu=*|workers=*|replay_backend=*|replay_batch_size=*|replay_dispatch=*|feeder_source=*|swap_max=*|address_mode=*|block_size=*|segment_size=*|chunk_size=*|unknown_policy=*|policy_startup_seconds=*|cache_ext_cgroup=*|baseline_cgroup=*|wss_trace_column=*|wss_bytes_column=*|mglru=*) COMMON_ARGS+=("$arg") ;;
         *) echo "[Error] Unknown total option: $arg" >&2; exit 2 ;;
     esac
 done
 case "$DATASET" in msr|fiu|baleen) ;; *) echo "Invalid dataset" >&2; exit 2 ;; esac
 [[ $REPETITIONS =~ ^[1-9][0-9]*$ ]] || { echo "Invalid repetitions" >&2; exit 2; }
 case "$DRY_RUN" in true|false) ;; *) echo "Invalid dry_run" >&2; exit 2 ;; esac
+case "$APPEND_RESULTS" in true|false) ;; *) echo "Invalid append_results" >&2; exit 2 ;; esac
+case "$BACKING_SEED_MODE" in auto|refill) ;; *) echo "Invalid backing_seed_mode; expected auto or refill" >&2; exit 2 ;; esac
 case "$TEST_PERF" in true|false|true,false|false,true) ;; *) echo "Invalid test_perf list" >&2; exit 2 ;; esac
 IFS=',' read -r -a TEST_PERF_MODES <<< "$TEST_PERF"
 case "$PERF_MODE" in record|tracepoint|both) ;; *) echo "Invalid perf_mode; no_perf always uses none" >&2; exit 2 ;; esac
@@ -73,7 +89,14 @@ DATA_DIR="${DATA_DIR:-/root/data/$DATASET}"
 WSS_CSV="${WSS_CSV:-$DATA_DIR/${DATASET}_wss.csv}"
 RESULTS_DIR="${RESULTS_DIR:-$BASE_DIR/results/blocks/total_${DATASET}_$(date +%Y%m%d-%H%M%S)_$$}"
 RESULTS_DIR=$(realpath -m -- "$RESULTS_DIR")
-[[ ! -e $RESULTS_DIR ]] || { echo "[Error] Results directory already exists: $RESULTS_DIR" >&2; exit 2; }
+if [[ $APPEND_RESULTS == true ]]; then
+    [[ -d $RESULTS_DIR && $TRACES != all ]] || {
+        echo "[Error] append_results=true requires an existing results directory and explicit traces=NAME,..." >&2
+        exit 2
+    }
+else
+    [[ ! -e $RESULTS_DIR ]] || { echo "[Error] Results directory already exists: $RESULTS_DIR" >&2; exit 2; }
+fi
 [[ -n $BACKING_ROOT ]] || { echo "Empty backing_root" >&2; exit 2; }
 
 RESOLVE=("$PYTHON" "$SCRIPT_DIR/blocks_config.py" list "$DATASET" --data-dir "$DATA_DIR"
@@ -86,6 +109,20 @@ for arg in "${COMMON_ARGS[@]}"; do
 done
 TRACE_LIST=$("${RESOLVE[@]}")
 mapfile -t TRACE_NAMES <<< "$TRACE_LIST"
+if [[ $APPEND_RESULTS == true ]]; then
+    # Preflight the whole selection before starting any arm. Partial traces and
+    # orphaned seeds must not be silently reused or overwritten.
+    for trace in "${TRACE_NAMES[@]}"; do
+        for existing_path in "$RESULTS_DIR/$trace" \
+            "$RESULTS_DIR/.backing_seeds/$trace.img" \
+            "$RESULTS_DIR/.backing_seeds/$trace.img.fill_backing.json"; do
+            if [[ -e $existing_path || -L $existing_path ]]; then
+                echo "[Error] Cannot append an already started trace: $existing_path" >&2
+                exit 2
+            fi
+        done
+    done
+fi
 IFS=',' read -r -a POLICY_NAMES <<< "$POLICIES"
 [[ ",$POLICIES," != *,,* ]] || { echo "Empty policy name" >&2; exit 2; }
 AVAILABLE=()
@@ -120,7 +157,7 @@ declare -A BACKING_SEEDS=()
 for trace in "${TRACE_NAMES[@]}"; do
     for policy in "${AVAILABLE[@]}"; do
         for ((iteration=1; iteration<=REPETITIONS; iteration++)); do
-            for test_perf in true false; do
+            for test_perf in "${TEST_PERF_MODES[@]}"; do
                 mode_label=no_perf effective_perf_mode=none
                 if [[ $test_perf == true ]]; then
                     mode_label=perf effective_perf_mode=$PERF_MODE
@@ -130,6 +167,7 @@ for trace in "${TRACE_NAMES[@]}"; do
                 baseline_source="${BASELINE_SOURCES[$baseline_key]:-}"
                 seed_mode=create
                 [[ -z ${BACKING_SEEDS[$trace]:-} ]] || seed_mode=restore
+                [[ $BACKING_SEED_MODE != refill ]] || seed_mode=refill
                 skip_baseline=$SKIP_BASELINE
                 [[ -z $baseline_source ]] || skip_baseline=true
                 cmd=("$SCRIPT_DIR/a_single_policy_compare.sh" "$DATASET" "$trace" "$policy"

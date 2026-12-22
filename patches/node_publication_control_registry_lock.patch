@@ -1,0 +1,35 @@
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -359,15 +359,15 @@
+ 
+ 	registry = cache_ext_ds_registry_from_folio(folio);
+ 
+-	/* Publication is a lifecycle operation, not a policy-list operation.
+-	 * Close and sweep serialize with this same lock. The caller holds the
+-	 * folio lock, excluding deletion/migration of this folio; teardown uses
+-	 * all_nodes_lock before inspecting or clearing its binding.
+-	 */
+-	spin_lock_irqsave(&registry->all_nodes_lock, flags);
++	/* A/B control: restore registry serialization of publication only.
++	 * Keep B's preservation window and release-publication semantics.
++	 */
++	write_lock_irqsave(&registry->lock, flags);
++	spin_lock(&registry->all_nodes_lock);
+ 	existing = READ_ONCE(folio->cache_ext_node);
+ 	if (existing) {
+-		spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
++		spin_unlock(&registry->all_nodes_lock);
++		write_unlock_irqrestore(&registry->lock, flags);
+ 		cache_ext_list_node_free(node);
+ 		return;
+ 	}
+@@ -377,7 +377,8 @@
+ 	list_add_tail(&node->all_node, &registry->all_nodes);
+ 	atomic64_inc(&registry->nr_nodes);
+ 	smp_store_release(&folio->cache_ext_node, node);
+-	spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
++	spin_unlock(&registry->all_nodes_lock);
++	write_unlock_irqrestore(&registry->lock, flags);
+ }
+ 
+ /*

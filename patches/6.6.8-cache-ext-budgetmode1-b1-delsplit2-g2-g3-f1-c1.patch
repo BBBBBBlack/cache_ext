@@ -1,0 +1,150 @@
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1410,12 +1410,29 @@
+ 	u64 size;
+ };
+ 
++/*
++ * cache_ext C1: folio_added() refault_flags, decoded from the native shadow
++ * entry the new folio replaced (mm/workingset.c:workingset_shadow_info()).
++ * Plain defines, not an enum, so they never enter BTF/vmlinux.h; policies
++ * mirror them in policies/cache_ext_lib.bpf.h.
++ */
++#define CACHE_EXT_REFAULT_SHADOW	(1U << 0) /* a classic shadow was replaced */
++#define CACHE_EXT_REFAULT_SAME_MEMCG	(1U << 1) /* reclaim targeting this memcg wrote it */
++#define CACHE_EXT_REFAULT_WORKINGSET	(1U << 2) /* the folio was workingset when evicted */
++#define CACHE_EXT_REFAULT_WRITE		(1U << 3) /* added for a write (__GFP_WRITE) */
++#define CACHE_EXT_REFAULT_STALE		(1U << 4) /* the shadow's memcg no longer exists */
++
+ // TODO: How can I make only some fields cache_ext_eviction_ctx writeable?
+ struct cache_ext_ops {
+ 	// Implement bpf_verifier_ops
+ 	s32  (*init)(struct mem_cgroup *memcg);
+ 	void (*evict_folios)(struct cache_ext_eviction_ctx *ctx, struct mem_cgroup *memcg);
+-	void (*folio_added)(struct folio *folio);
++	/* refault_distance is in pages on the shadow memcg's nonresident_age clock;
++	 * it is 0 unless refault_flags has SHADOW and not STALE. Programs that
++	 * declare only @folio keep working: they never read the extra arguments.
++	 */
++	void (*folio_added)(struct folio *folio, u64 refault_distance,
++			    u32 refault_flags);
+ 	void (*folio_accessed)(struct folio *folio);
+ 	void (*folios_evicted)(struct cache_ext_evicted_ctx *ctx);
+ 	bool (*admit_folio)(struct cache_ext_admission_ctx *ctx);
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -344,6 +344,7 @@
+ 
+ /* linux/mm/workingset.c */
+ bool workingset_test_recent(void *shadow, bool file, bool *workingset);
++u32 workingset_shadow_info(void *shadow, struct mem_cgroup *memcg, u64 *distance);
+ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages);
+ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg);
+ void workingset_refault(struct folio *folio, void *shadow);
+--- a/mm/workingset.c
++++ b/mm/workingset.c
+@@ -497,6 +497,59 @@
+ }
+ 
+ /**
++ * workingset_shadow_info - describe a page-cache shadow entry for cache_ext
++ * @shadow: the entry the new folio replaced in the page cache, or NULL
++ * @memcg: the memcg the new folio is charged to
++ * @distance: set to the refault distance in pages, or 0 if unavailable
++ *
++ * cache_ext C1. Decodes the same refault distance as
++ * workingset_test_recent(), on the eviction memcg's nonresident_age clock,
++ * but never ages that clock, activates, or counts anything, so native
++ * refault handling is unchanged. The caller has already overwritten the
++ * shadow; this only reads its value.
++ *
++ * Return: CACHE_EXT_REFAULT_* flags; 0 if @shadow is not a classic shadow.
++ */
++u32 workingset_shadow_info(void *shadow, struct mem_cgroup *memcg, u64 *distance)
++{
++	struct mem_cgroup *eviction_memcg;
++	struct lruvec *eviction_lruvec;
++	struct pglist_data *pgdat;
++	unsigned long eviction;
++	unsigned long refault;
++	bool workingset;
++	int memcgid;
++	u32 flags;
++
++	*distance = 0;
++	/* MGLRU stores a generation token, not a nonresident_age timestamp. */
++	if (!shadow || !xa_is_value(shadow) || lru_gen_enabled())
++		return 0;
++
++	flags = CACHE_EXT_REFAULT_SHADOW;
++	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset);
++	if (workingset)
++		flags |= CACHE_EXT_REFAULT_WORKINGSET;
++	eviction <<= bucket_order;
++
++	/* mem_cgroup_from_id() requires RCU; the memcg may go offline later. */
++	rcu_read_lock();
++	eviction_memcg = mem_cgroup_from_id(memcgid);
++	if (!mem_cgroup_disabled() && !eviction_memcg) {
++		flags |= CACHE_EXT_REFAULT_STALE;
++	} else {
++		if (eviction_memcg == memcg)
++			flags |= CACHE_EXT_REFAULT_SAME_MEMCG;
++		eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
++		refault = atomic_long_read(&eviction_lruvec->nonresident_age);
++		/* Same formula and wrap behaviour as workingset_test_recent(). */
++		*distance = (refault - eviction) & EVICTION_MASK;
++	}
++	rcu_read_unlock();
++	return flags;
++}
++
++/**
+  * workingset_refault - Evaluate the refault of a previously evicted folio.
+  * @folio: The freshly allocated replacement folio.
+  * @shadow: Shadow entry of the evicted folio.
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -930,6 +930,10 @@
+ 	int huge = folio_test_hugetlb(folio);
+ 	bool charged = false;
+ 	long nr = 1;
++	/* cache_ext C1: read before GFP_RECLAIM_MASK below drops __GFP_WRITE. */
++	bool for_write = !!(gfp & __GFP_WRITE);
++	/* cache_ext C1: the shadow replaced by the successful attempt, if any. */
++	void *shadow = NULL;
+ 
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+ 	VM_BUG_ON_FOLIO(folio_test_swapbacked(folio), folio);
+@@ -966,6 +970,8 @@
+ 			}
+ 		}
+ 
++		/* Per attempt: a retry after -ENOMEM sees the slot again. */
++		shadow = old;
+ 		if (old) {
+ 			if (shadowp)
+ 				*shadowp = old;
+@@ -1008,8 +1014,20 @@
+ 		int cache_ext_idx = srcu_read_lock(&cache_ext_srcu);
+ 		struct cache_ext_ops *pcext_ops = get_cache_ext_ops(memcg);
+ 
+-		if (pcext_ops && pcext_ops->folio_added)
+-			pcext_ops->folio_added(folio);
++		if (pcext_ops && pcext_ops->folio_added) {
++			u64 refault_distance;
++			u32 refault_flags;
++
++			/* C1: a read-only decode of the shadow; workingset_refault()
++			 * in filemap_add_folio() still handles the refault natively.
++			 */
++			refault_flags = workingset_shadow_info(shadow, memcg,
++							       &refault_distance);
++			if (for_write)
++				refault_flags |= CACHE_EXT_REFAULT_WRITE;
++			pcext_ops->folio_added(folio, refault_distance,
++					       refault_flags);
++		}
+ 		srcu_read_unlock(&cache_ext_srcu, cache_ext_idx);
+ 	}
+ 

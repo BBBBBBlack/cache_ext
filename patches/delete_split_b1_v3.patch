@@ -1,0 +1,323 @@
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -134,6 +134,16 @@
+   u64 ready_generation;
+ };
+ 
++/* Stack-only synchronous deletion transaction. A non-NULL node means begin
++ * owns an RCU read lock which finish must release on the SAME thread.
++ * Keep the native folio ownership and memcg charge until finish returns;
++ * do not pass this context to a worker or across a sleeping callback.
++ */
++struct cache_ext_delete_ctx {
++  struct cache_ext_list_node *node;
++  struct cache_ext_ds_registry *registry;
++};
++
+ #define CACHE_EXT_NODE_REMOVED BIT(0)
+ #define CACHE_EXT_NODE_FREED   BIT(1)
+ #define CACHE_EXT_NODE_RECLAIM_DEFERRED BIT(2)
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -88,6 +88,9 @@
+ void free_valid_folios_set(struct valid_folios_set *valid_folios_set);
+ void valid_folios_add(struct folio *folio);
+ void valid_folios_del(struct folio *folio);
++void valid_folios_del_begin(struct folio *folio,
++			  struct cache_ext_delete_ctx *ctx);
++void valid_folios_del_finish(struct cache_ext_delete_ctx *ctx);
+ bool valid_folios_exists(struct valid_folios_set *valid_folios_set, struct folio *folio);
+ bool valid_folios_exists_unlocked(struct valid_folios_set *valid_folios_set, struct folio *folio);
+ struct valid_folios_set * lruvec_to_valid_folios_set(struct lruvec *lruvec);
+--- a/include/linux/pagemap.h
++++ b/include/linux/pagemap.h
+@@ -1202,6 +1202,12 @@
+ 		pgoff_t index, gfp_t gfp);
+ void filemap_remove_folio(struct folio *folio);
+ void __filemap_remove_folio(struct folio *folio, void *shadow);
++struct cache_ext_delete_ctx;
++/* Caller holds i_pages lock. Finish synchronously after dropping the mapping
++ * locks, before filesystem free_folio, memcg uncharge or native folio release.
++ */
++void __filemap_remove_folio_begin(struct folio *folio, void *shadow,
++				struct cache_ext_delete_ctx *ctx);
+ void replace_page_cache_folio(struct folio *old, struct folio *new);
+ void delete_from_page_cache_batch(struct address_space *mapping,
+ 				  struct folio_batch *fbatch);
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -383,24 +383,30 @@
+ }
+ 
+ /*
+- * Delete a folio from the valid folio hash table. If the folio is not in the
+- * hash table, do nothing.
+- */
+-void valid_folios_del(struct folio *folio) {
++ * Retire a folio's node under the registry lock. On success, leave its
++ * lifecycle-list cleanup and the matching RCU unlock to finish.
++ */
++void valid_folios_del_begin(struct folio *folio,
++			  struct cache_ext_delete_ctx *ctx)
++{
+ 	struct cache_ext_list_node *node;
+ 	struct cache_ext_ds_registry *registry;
+-	unsigned long reg_flags, flags;
+-
++	unsigned long reg_flags;
++
++	ctx->node = NULL;
++	ctx->registry = NULL;
+ 	if (!folio)
+ 		return;
+ 
+ 	/* A detach can clear/free the node between the pointer load and lock.
+ 	 * kfree_rcu protects this independent deletion path, not just callbacks.
+-	 */
+-	guard(rcu)();
++	 * On success this read-side section extends through finish, including
++	 * the interval after xa_lock/inode lock are dropped.
++	 */
++	rcu_read_lock();
+ 	node = READ_ONCE(folio->cache_ext_node);
+ 	if (!node)
+-		return;
++		goto out_rcu;
+ 
+ 	registry = cache_ext_ds_registry_from_folio(folio);
+ 
+@@ -408,7 +414,7 @@
+ 	reg_flags = cache_ext_ds_registry_write_lock(folio);
+ 	if (READ_ONCE(folio->cache_ext_node) != node) {
+ 		cache_ext_ds_registry_write_unlock(folio, reg_flags);
+-		return;
++		goto out_rcu;
+ 	}
+ 	cache_ext_list_node_mark_removed(node);
+ 	if (READ_ONCE(folio->cache_ext_node) == node)
+@@ -418,6 +424,25 @@
+ 		list_del_init(&node->node);
+ 	cache_ext_ds_registry_write_unlock(folio, reg_flags);
+ 
++	ctx->node = node;
++	ctx->registry = registry;
++	return;
++
++out_rcu:
++	rcu_read_unlock();
++}
++
++void valid_folios_del_finish(struct cache_ext_delete_ctx *ctx)
++{
++	struct cache_ext_list_node *node = ctx->node;
++	struct cache_ext_ds_registry *registry = ctx->registry;
++	unsigned long flags;
++
++	if (!node)
++		return;
++
++	/* Detach may already have unlinked this node and scheduled kfree_rcu.
++	 * begin's continuous RCU section keeps node/list links alive here. */
+ 	spin_lock_irqsave(&registry->all_nodes_lock, flags);
+ 	if (!list_empty(&node->all_node)) {
+ 		list_del_init(&node->all_node);
+@@ -426,6 +451,17 @@
+ 	spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
+ 
+ 	cache_ext_list_node_free_removed(node);
++	ctx->node = NULL;
++	ctx->registry = NULL;
++	rcu_read_unlock();
++}
++
++void valid_folios_del(struct folio *folio)
++{
++	struct cache_ext_delete_ctx ctx;
++
++	valid_folios_del_begin(folio, &ctx);
++	valid_folios_del_finish(&ctx);
+ }
+ 
+ void valid_folios_clear_list(struct valid_folios_set *valid_folios_set) {
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -216,7 +216,9 @@
+  * sure the page is locked and that nobody else uses it - or that usage
+  * is safe.  The caller must hold the i_pages lock.
+  */
+-void __filemap_remove_folio(struct folio *folio, void *shadow)
++static __always_inline void
++__filemap_remove_folio_impl(struct folio *folio, void *shadow,
++			   struct cache_ext_delete_ctx *ctx)
+ {
+ 	struct address_space *mapping = folio->mapping;
+ 	struct mem_cgroup *memcg = folio_memcg(folio);
+@@ -233,13 +235,30 @@
+ 		srcu_read_unlock(&cache_ext_srcu, cache_ext_idx);
+ 	}
+ 
+-	if (memcg && memcg->cache_ext_valid)
+-		valid_folios_del(folio);
++	if (memcg && memcg->cache_ext_valid) {
++		if (ctx)
++			valid_folios_del_begin(folio, ctx);
++		else
++			valid_folios_del(folio);
++	}
+ 	trace_mm_filemap_delete_from_page_cache(folio);
+ 	filemap_unaccount_folio(mapping, folio);
+ 	page_cache_delete(mapping, folio, shadow);
+ }
+ 
++void __filemap_remove_folio(struct folio *folio, void *shadow)
++{
++	/* Preserve immediate cleanup for truncate, split and other callers. */
++	__filemap_remove_folio_impl(folio, shadow, NULL);
++}
++
++void __filemap_remove_folio_begin(struct folio *folio, void *shadow,
++				struct cache_ext_delete_ctx *ctx)
++{
++	*ctx = (struct cache_ext_delete_ctx) { };
++	__filemap_remove_folio_impl(folio, shadow, ctx);
++}
++
+ void filemap_free_folio(struct address_space *mapping, struct folio *folio)
+ {
+ 	void (*free_folio)(struct folio *);
+@@ -265,16 +284,21 @@
+ void filemap_remove_folio(struct folio *folio)
+ {
+ 	struct address_space *mapping = folio->mapping;
++	struct cache_ext_delete_ctx delete_ctx;
+ 
+ 	BUG_ON(!folio_test_locked(folio));
+ 	spin_lock(&mapping->host->i_lock);
+ 	xa_lock_irq(&mapping->i_pages);
+-	__filemap_remove_folio(folio, NULL);
++	__filemap_remove_folio_begin(folio, NULL, &delete_ctx);
+ 	xa_unlock_irq(&mapping->i_pages);
+ 	if (mapping_shrinkable(mapping))
+ 		inode_add_lru(mapping->host);
+ 	spin_unlock(&mapping->host->i_lock);
+ 
++	/* Finish node retirement while the caller still owns the folio and its
++	 * memcg charge. End RCU before the filesystem callback and ref drop.
++	 */
++	valid_folios_del_finish(&delete_ctx);
+ 	filemap_free_folio(mapping, folio);
+ }
+ 
+@@ -335,7 +359,14 @@
+ void delete_from_page_cache_batch(struct address_space *mapping,
+ 				  struct folio_batch *fbatch)
+ {
+-	int i;
++	/* Eviction callbacks finish before deletion starts. Reuse their scratch
++	 * space for pending retirement, without growing every cache_ext node.
++	 */
++	union {
++		struct cache_ext_evicted_ctx evicted;
++		struct cache_ext_delete_ctx delete[PAGEVEC_SIZE];
++	} cache_ext_ctx;
++	int i, nr_pending = 0;
+ 	bool cache_ext_active = false;
+ 
+ 	if (!folio_batch_count(fbatch))
+@@ -351,28 +382,29 @@
+ 	/* cache_ext: batch folios_evicted hook — one BPF call for the whole batch */
+ 	if (cache_ext_active) {
+ 		int cache_ext_idx = srcu_read_lock(&cache_ext_srcu);
+-		struct cache_ext_evicted_ctx ctx = { .nr_folios = 0 };
++		struct cache_ext_evicted_ctx *ctx = &cache_ext_ctx.evicted;
+ 		struct cache_ext_ops *batch_ops = NULL;
+ 		bool ops_uniform = true;
+ 
++		*ctx = (struct cache_ext_evicted_ctx) { };
+ 		for (i = 0; i < folio_batch_count(fbatch); i++) {
+ 			struct cache_ext_ops *ops = get_cache_ext_ops(folio_memcg(fbatch->folios[i]));
+ 			if (i == 0)
+ 				batch_ops = ops;
+ 			else if (ops != batch_ops)
+ 				ops_uniform = false;
+-			if (ctx.nr_folios < 32)
+-				ctx.folios[ctx.nr_folios++] = fbatch->folios[i];
++			if (ctx->nr_folios < 32)
++				ctx->folios[ctx->nr_folios++] = fbatch->folios[i];
+ 		}
+ 		if (ops_uniform && batch_ops && batch_ops->folios_evicted)
+-			batch_ops->folios_evicted(&ctx);
++			batch_ops->folios_evicted(ctx);
+ 		else if (!ops_uniform) {
+ 			for (i = 0; i < folio_batch_count(fbatch); i++) {
+ 				struct cache_ext_ops *ops = get_cache_ext_ops(folio_memcg(fbatch->folios[i]));
+ 				if (ops && ops->folios_evicted) {
+-					struct cache_ext_evicted_ctx single = { .nr_folios = 1 };
+-					single.folios[0] = fbatch->folios[i];
+-					ops->folios_evicted(&single);
++					*ctx = (struct cache_ext_evicted_ctx) { .nr_folios = 1 };
++					ctx->folios[0] = fbatch->folios[i];
++					ops->folios_evicted(ctx);
+ 				}
+ 			}
+ 		}
+@@ -385,8 +417,14 @@
+ 		struct folio *folio = fbatch->folios[i];
+ 		struct mem_cgroup *memcg = folio_memcg(folio);
+ 
+-		if (memcg && memcg->cache_ext_valid)
+-			valid_folios_del(folio);
++		if (memcg && memcg->cache_ext_valid) {
++			struct cache_ext_delete_ctx *ctx =
++				&cache_ext_ctx.delete[nr_pending];
++
++			valid_folios_del_begin(folio, ctx);
++			if (ctx->node)
++				nr_pending++;
++		}
+ 		trace_mm_filemap_delete_from_page_cache(folio);
+ 		filemap_unaccount_folio(mapping, folio);
+ 	}
+@@ -395,6 +433,13 @@
+ 	if (mapping_shrinkable(mapping))
+ 		inode_add_lru(mapping->host);
+ 	spin_unlock(&mapping->host->i_lock);
++
++	/* Successful begins retain nested RCU read locks. Drain ALL contexts
++	 * before any filesystem callback (which may sleep) or folio ref drop.
++	 * The locked, referenced batch keeps folios and their charges alive.
++	 */
++	for (i = 0; i < nr_pending; i++)
++		valid_folios_del_finish(&cache_ext_ctx.delete[i]);
+ 
+ 	for (i = 0; i < folio_batch_count(fbatch); i++)
+ 		filemap_free_folio(mapping, fbatch->folios[i]);
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1504,6 +1504,7 @@
+   }
+   else
+   {
++    struct cache_ext_delete_ctx delete_ctx;
+     void (*free_folio)(struct folio*);
+ 
+     free_folio = mapping->a_ops->free_folio;
+@@ -1526,11 +1527,17 @@
+     if (reclaimed && folio_is_file_lru(folio) &&
+         !mapping_exiting(mapping) && !dax_mapping(mapping))
+       shadow = workingset_eviction(folio, target_memcg);
+-    __filemap_remove_folio(folio, shadow);
++    __filemap_remove_folio_begin(folio, shadow, &delete_ctx);
+     xa_unlock_irq(&mapping->i_pages);
+     if (mapping_shrinkable(mapping))
+       inode_add_lru(mapping->host);
+     spin_unlock(&mapping->host->i_lock);
++
++    /* Native ownership and memcg charge still keep folio/registry alive.
++     * Refcount is frozen at zero: do not acquire/drop an extra folio ref.
++     * End the node's RCU protection before a possibly sleeping FS callback.
++     */
++    valid_folios_del_finish(&delete_ctx);
+ 
+     if (free_folio)
+       free_folio(folio);

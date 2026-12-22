@@ -1,3 +1,6 @@
+# Keep plain `make` (including build_policies.sh) building all policy loaders.
+.DEFAULT_GOAL := all
+
 # Define the compiler and the flags
 # See: https://stackoverflow.com/questions/76035116/cannot-use-ebpf-kptr-ref-feature
 CLANG ?= clang
@@ -20,6 +23,34 @@ ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' \
 			 | sed 's/loongarch64/loongarch/')
 
 VMLINUX_H = vmlinux.h
+
+# Backend is part of the experiment identity. Force a rebuild when switching
+# this command-line choice so a stale object/skeleton cannot select the old one.
+S3FIFO_GHOST_BACKEND ?= fifo
+ifeq ($(S3FIFO_GHOST_BACKEND),fifo)
+S3FIFO_GHOST_DEFINE = -DS3FIFO_GHOST_FIFO=1
+else ifeq ($(S3FIFO_GHOST_BACKEND),lru)
+S3FIFO_GHOST_DEFINE = -DS3FIFO_GHOST_FIFO=0
+else
+$(error S3FIFO_GHOST_BACKEND must be fifo or lru)
+endif
+cache_ext_s3fifo.bpf.o: override CFLAGS += $(S3FIFO_GHOST_DEFINE)
+# Select legacy scalar keys for a same-kernel G3 control without a hot branch.
+S3FIFO_GHOST_KEY ?= folio
+ifeq ($(S3FIFO_GHOST_KEY),folio)
+ifeq ($(S3FIFO_GHOST_BACKEND),fifo)
+cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_GHOST_FOLIO_KEY=1
+else
+cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_GHOST_FOLIO_KEY=0
+endif
+else ifeq ($(S3FIFO_GHOST_KEY),scalar)
+cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_GHOST_FOLIO_KEY=0
+else
+$(error S3FIFO_GHOST_KEY must be folio or scalar)
+endif
+cache_ext_s3fifo.bpf.o: cache_ext_lib.bpf.h FORCE_S3FIFO
+.PHONY: FORCE_S3FIFO
+FORCE_S3FIFO:
 
 # Get Clang's default includes on this system. We'll explicitly add these dirs
 # to the includes list when compiling with `-target bpf` because otherwise some

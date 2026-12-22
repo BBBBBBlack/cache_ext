@@ -42,11 +42,11 @@ cleanup_bg() {
     fi
 }
 usage() {
-    echo "用法: $0 <cluster> <policy> [cgroup_size] [limit-nr-op|ignore-nr-op] [test_memory=true|false] [memory_interval=<seconds>] [perf_mode=none|record|tracepoint|both] [test_perf=true|false] [results_dir=<path>] [runtime=<seconds>] [warmup=<seconds>] [cache_ext_cgroup=<name>] [baseline_cgroup=<name>] [disable_readahead=true|false] [readahead_kb=<default|N>] [skip_baseline=true|false]"
+    echo "用法: $0 <cluster> <policy> [cgroup_size] [limit-nr-op|ignore-nr-op] [test_memory=true|false] [memory_interval=<seconds>] [perf_mode=none|record|tracepoint|both] [test_perf=true|false] [results_dir=<path>] [workers=N] [runtime=<seconds>] [warmup=<seconds>] [cache_ext_cgroup=<name>] [baseline_cgroup=<name>] [disable_readahead=true|false] [readahead_kb=<default|N>] [skip_baseline=true|false]"
     echo ""
     echo "  cluster:      Twitter trace cluster 编号，如 17, 18, 24, 34, 52"
     echo ""
-    echo "  policy:       fifo, lru, lfu, arc, s3fifo, lhd"
+    echo "  policy:       base, fifo, lru, lfu, arc, s3fifo, lhd"
     echo ""
     echo "  cgroup_size:  内存限制 (默认自动计算)，如 200M, 1G"
     echo ""
@@ -54,6 +54,7 @@ usage() {
     echo "  limit-nr-op:  Twitter bench 到 nr_op 或 runtime_seconds 任一条件满足即停止"
     echo ""
     echo "  test_memory: 默认 false；开启内存/IO统计；默认保留30秒对齐快照和吞吐"
+    echo "  host_snapshots=true 配合 test_memory=true，采集整个 Trace 阶段的宿主机快照"
     echo "  memory_poll: auto（默认，避免重复采样）|true（额外独立采样）|false；独立采样还需 test_memory=true"
     echo "  memory_interval: 默认 5 秒；test_memory=true 时生效"
     echo "  perf_mode:    none=关闭 perf 监测；record=仅调用栈；tracepoint=仅 page-cache 事件计数；both=两者开启"
@@ -62,7 +63,8 @@ usage() {
     echo "  test_perf:    兼容参数；true=both，false=none（默认）；显式 perf_mode 优先，不受参数顺序影响"
     echo "  results_dir: 默认 results；JSON 和所有监测日志按模式区分，另保留不带模式的最新 JSON 副本"
     echo ""
-    echo "  runtime:      默认 240；写入 bench YAML 的 workload.runtime_seconds"
+    echo "  workers=N 指定 My-YCSB 工作线程数，默认 2"
+    echo "  runtime:      默认 1800；写入 bench YAML 的 workload.runtime_seconds"
     echo "  warmup:       默认 45；写入 bench YAML 的 workload.warmup_runtime_seconds"
     echo ""
     echo "  cache_ext_cgroup: 默认 cache_ext_test；Direct/Dispatcher cache_ext 阶段使用的 cgroup 名"
@@ -70,7 +72,8 @@ usage() {
     echo "  disable_readahead: 默认 false；true 时临时将 DB 所在块设备 readahead 设为 0，退出时恢复"
     echo "  readahead_kb: 默认 default，即不修改；传入非负整数 N 时临时将 DB 所在块设备 read_ahead_kb 设为 N，退出时恢复"
     echo "  skip_baseline: 默认 false；true 时跳过 Baseline 阶段；当前 JSON 中不会写入 baseline"
-    echo "  policy_loader: 可选独立 loader 路径；默认 policies/cache_ext_<policy>.out"
+    echo "  policy_loader 可指定独立 loader 路径。L1s1 下 FIFO 和 S3FIFO 默认使用 L1s1 构建。"
+    echo "  第二个位置参数 base 仅跑 baseline。cpu=N 指定 CPU 数量。"
     echo ""
     echo "示例:"
     echo "  $0 17 s3fifo"
@@ -99,7 +102,7 @@ if ! uname -r | grep -q "cache-ext"; then
     exit 1
 fi
 
-SCRIPT_PATH=$(realpath $0)
+SCRIPT_PATH=$(realpath "$0")
 BASE_DIR=$(realpath "$(dirname $SCRIPT_PATH)/../../")
 BENCH_PATH="$BASE_DIR/bench"
 RESULTS_PATH="$BASE_DIR/results"
@@ -112,11 +115,13 @@ POLICY_NAME="$2"
 CGROUP_SIZE=""
 TRACE_NR_OP_MODE="ignore-nr-op"
 TEST_MEMORY=false
+HOST_SNAPSHOTS=false
 MEMORY_POLL="${MEMORY_POLL:-auto}"
 TEST_PERF=false
 PERF_MODE=""
 MEMORY_SAMPLE_INTERVAL=5
-RUNTIME_SECONDS=240
+WORKERS="${WORKERS:-2}"
+RUNTIME_SECONDS=1800
 WARMUP_RUNTIME_SECONDS=45
 CACHE_EXT_CGROUP_NAME="cache_ext_test"
 BASELINE_CGROUP_NAME="baseline_test"
@@ -124,8 +129,26 @@ DISABLE_READAHEAD=false
 READAHEAD_KB="default"
 SKIP_BASELINE=false
 POLICY_LOADER="$POLICY_PATH/cache_ext_${POLICY_NAME}.out"
+case "$(uname -r)" in
+    *-l1s1nf) BUILD=${POLICY_BUILD:-$BASE_DIR/results/analysis/lruvec_l1s1nf/policies_w4000000} ;;
+    *-l1s1) BUILD=${POLICY_BUILD:-$BASE_DIR/results/analysis/lruvec_l1s1/policies_r2_w4000000} ;;
+    *) BUILD= ;;
+esac
+if [[ -n $BUILD ]]; then
+    case "$POLICY_NAME" in
+        fifo) POLICY_LOADER="$BUILD/fifo/policies/cache_ext_fifo.out" ;;
+        s3fifo) POLICY_LOADER="$BUILD/s3fifo_shadow_l1/policies/cache_ext_s3fifo.out" ;;
+    esac
+fi
+CPU_COUNT=$(nproc)
 for arg in "${@:3}"; do
     case "$arg" in
+        host_snapshots=true|host_snapshots=false) HOST_SNAPSHOTS="${arg#*=}" ;;
+        workers=*) WORKERS="${arg#*=}" ;;
+        cpu=*)
+            CPU_COUNT="${arg#*=}"
+            [[ "$CPU_COUNT" =~ ^[1-9][0-9]*$ ]] || usage
+            ;;
         test_leveldb_io=*|sst_sample_every=*|diagnostic_*=*)
             echo "[Error] Retired diagnostics option: $arg; use test_memory=true" >&2; usage ;;
         memory_poll=*) MEMORY_POLL="${arg#*=}" ;;
@@ -231,7 +254,10 @@ for arg in "${@:3}"; do
     esac
 done
 
-if [ ! -x "$POLICY_LOADER" ]; then
+[[ $WORKERS =~ ^[1-9][0-9]*$ ]] || { echo "[Error] Invalid worker count: $WORKERS" >&2; exit 2; }
+if [[ "$POLICY_NAME" == base ]]; then
+    [[ "$SKIP_BASELINE" == false ]] || usage
+elif [ ! -x "$POLICY_LOADER" ]; then
     echo "[Error] Missing executable policy loader: $POLICY_LOADER" >&2
     exit 2
 fi
@@ -258,12 +284,16 @@ esac
 RUN_MODE_TAG="$PERF_MODE"
 
 ITERATIONS=1
+if [[ $HOST_SNAPSHOTS == true && $TEST_MEMORY != true ]]; then
+    echo "[Error] host_snapshots=true requires test_memory=true" >&2
+    exit 2
+fi
 source "$BASE_DIR/eval/leveldb_io_monitor.sh"
 resolve_memory_poll
 check_leveldb_io_binary
 BENCHMARK="twitter_cluster${CLUSTER}_bench"
 DB_PATH="$DB_DIRS/data/leveldb_twitter_cluster${CLUSTER}_db"
-TRACES_DIR="$DB_DIRS/data/twitter/traces"
+TRACES_DIR="${LOCAL_TRACES_DIR:-$DB_DIRS/data/twitter/traces}"
 
 # 如果数据库目录不存在，自动用 init trace 初始化
 INIT_CONFIG="$YCSB_PATH/leveldb/config/twitter_cluster${CLUSTER}_init.yaml"
@@ -326,7 +356,7 @@ PY
 fi
 
 case "$POLICY_NAME" in
-    fifo|lru|lfu|arc|s3fifo|lhd)
+    base|fifo|lru|lfu|arc|s3fifo|lhd)
     ;;
     *)
     echo "[Error] 无效的策略: $POLICY_NAME"
@@ -357,6 +387,7 @@ RESULT_FILE="${LEGACY_RESULT_FILE%.json}_${RUN_MODE_TAG}.json"
 echo "[Info] Twitter cluster: $CLUSTER"
 echo "[Info] 所选 cache_ext 策略: $POLICY_NAME"
 echo "[Info] Twitter nr_op 模式: $TRACE_NR_OP_MODE"
+echo "[Info] workers=$WORKERS"
 echo "[Info] runtime_seconds: $RUNTIME_SECONDS"
 echo "[Info] warmup_runtime_seconds: $WARMUP_RUNTIME_SECONDS"
 echo "[Info] cache_ext cgroup: $CACHE_EXT_CGROUP_NAME"
@@ -512,9 +543,14 @@ run_benchmark_with_throughput() {
     shift
 
     if [ "$TEST_MEMORY" = true ]; then
-        run_with_leveldb_io "$stage" \
-            "$RESULTS_PATH/twitter_spc_${POLICY_NAME}_cluster${CLUSTER}_${CGROUP_SIZE_TAG}" \
-            "$RUN_MODE_TAG" "$@"
+        # A standalone re-run can reuse its prefix. Preserve the matching host
+        # log alongside the IO log rotated by run_with_leveldb_io.
+        local prefix="${LEGACY_RESULT_FILE%.json}"
+        local host_log="${prefix}_leveldb_io_${RUN_MODE_TAG}_${stage}.jsonl.host.jsonl"
+        if [[ -f "$host_log" ]]; then
+            mv --backup=numbered -- "$host_log" "$host_log.previous"
+        fi
+        run_with_leveldb_io "$stage" "$prefix" "$RUN_MODE_TAG" "$@"
         return
     fi
 
@@ -751,7 +787,8 @@ fi
 
 BASE_CMD=(
     python3 "$BENCH_PATH/a_bench_twitter_trace.py"
-    --cpu 8
+    --cpu "$CPU_COUNT"
+    --workers "$WORKERS"
     --results-file "$RESULT_FILE"
     --leveldb-db "$DB_PATH"
     --iterations "$ITERATIONS"
@@ -765,6 +802,7 @@ BASE_CMD=(
     "${CGROUP_SIZE_ARGS[@]}"
     "${TRACE_NR_OP_ARGS[@]}"
 )
+if [[ $HOST_SNAPSHOTS == true ]]; then BASE_CMD+=(--host-snapshots); fi
 
 # ====================================================================
 # 阶段 1/3：运行原生 Linux 基线测试 (Baseline)
@@ -790,16 +828,18 @@ fi
 # ====================================================================
 # 阶段 2/3：运行 cache_ext 独立策略测试
 # ====================================================================
-echo "--------------------------------------------------------"
-echo "[阶段 2/3] 运行: cache_ext 独立加载 $POLICY_NAME 策略"
-echo "--------------------------------------------------------"
-start_memory_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
-start_pcache_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
-start_perf_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
-run_benchmark_with_throughput "direct_${POLICY_NAME}" --policy-loader "$POLICY_LOADER"
-stop_perf_monitor
-stop_pcache_monitor
-stop_memory_monitor
+if [[ "$POLICY_NAME" != base ]]; then
+    echo "--------------------------------------------------------"
+    echo "[阶段 2/3] 运行: cache_ext 独立加载 $POLICY_NAME 策略"
+    echo "--------------------------------------------------------"
+    start_memory_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
+    start_pcache_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
+    start_perf_monitor "direct_${POLICY_NAME}" "$CACHE_EXT_CGROUP_NAME"
+    run_benchmark_with_throughput "direct_${POLICY_NAME}" --policy-loader "$POLICY_LOADER"
+    stop_perf_monitor
+    stop_pcache_monitor
+    stop_memory_monitor
+fi
 
 # ====================================================================
 # 阶段 3/3：运行 cache_ext Dispatcher + 策略测试
@@ -850,10 +890,7 @@ if [ -d "$TEMP_DB" ]; then
     echo "[Done] LevelDB temp directory cleaned: $TEMP_DB"
 fi
 
-if [ -d "/sys/fs/bpf/cache_ext" ]; then
-    sudo rm -rf /sys/fs/bpf/cache_ext
-    echo "[Done] eBPF maps unpinned."
-fi
+# Direct loaders own their links. Leave unrelated pinned dispatcher maps alone.
 if [ -n "${CGROUP_TEST_PATH:-}" ] && [ -d "$CGROUP_TEST_PATH" ]; then
     sudo rmdir "$CGROUP_TEST_PATH" 2>/dev/null || true
     echo "[Done] Cgroup cleaned up: $CGROUP_TEST_PATH"

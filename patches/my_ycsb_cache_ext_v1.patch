@@ -1,0 +1,4039 @@
+cache_ext My-YCSB working tree v1
+
+Base commit: df9f1a666c5c5ec97d62c6f7773876426c1d88c9
+Patched tree: a9782273721b28222cc76ddd9e7db10772f1d26f
+LevelDB sibling: 66f3f5b84d827defdbeb60bc62af7a2d86c18668
+
+Apply from the cache_ext root with:
+  git -C My-YCSB apply ../patches/my_ycsb_cache_ext_v1.patch
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3c6a6ffb3e152cb4e549160718a62958818833f6..3007eb1008026c9694ca06dadc29e3b69a313d08 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -65,23 +65,30 @@ set(CoreSource core/client.cpp
+                core/worker.cpp
+                core/workload.cpp)
+ 
+-set(WiredTigerClientSource wiredtiger/wt_client.cpp)
+-add_executable(init_wt ${CoreSource} ${WiredTigerClientSource} wiredtiger/init_wt.cpp)
+-add_executable(run_wt ${CoreSource} ${WiredTigerClientSource} wiredtiger/run_wt.cpp)
+-target_link_libraries(init_wt /usr/local/lib/libwiredtiger.so pthread ${YAML_CPP_LIBRARIES})
+-target_link_libraries(run_wt /usr/local/lib/libwiredtiger.so pthread ${YAML_CPP_LIBRARIES})
+-
+-# Add the same for RocksDB
+-set(RocksDBClientSource rocksdb/rocksdb_client.cpp)
+-add_executable(init_rocksdb ${CoreSource} ${RocksDBClientSource} rocksdb/init_rocksdb.cpp)
+-add_executable(run_rocksdb ${CoreSource} ${RocksDBClientSource} rocksdb/run_rocksdb.cpp)
+-target_link_libraries(init_rocksdb /usr/local/lib/librocksdb.so pthread ${YAML_CPP_LIBRARIES})
+-target_link_libraries(run_rocksdb /usr/local/lib/librocksdb.so pthread ${YAML_CPP_LIBRARIES})
++# set(WiredTigerClientSource wiredtiger/wt_client.cpp)
++# add_executable(init_wt ${CoreSource} ${WiredTigerClientSource} wiredtiger/init_wt.cpp)
++# add_executable(run_wt ${CoreSource} ${WiredTigerClientSource} wiredtiger/run_wt.cpp)
++# target_link_libraries(init_wt /usr/local/lib/libwiredtiger.so pthread ${YAML_CPP_LIBRARIES})
++# target_link_libraries(run_wt /usr/local/lib/libwiredtiger.so pthread ${YAML_CPP_LIBRARIES})
++
++# # Add the same for RocksDB
++# set(RocksDBClientSource rocksdb/rocksdb_client.cpp)
++# add_executable(init_rocksdb ${CoreSource} ${RocksDBClientSource} rocksdb/init_rocksdb.cpp)
++# add_executable(run_rocksdb ${CoreSource} ${RocksDBClientSource} rocksdb/run_rocksdb.cpp)
++# target_link_libraries(init_rocksdb /usr/local/lib/librocksdb.so pthread ${YAML_CPP_LIBRARIES})
++# target_link_libraries(run_rocksdb /usr/local/lib/librocksdb.so pthread ${YAML_CPP_LIBRARIES})
+ 
+ # Add the same for LevelDB
+-set(LevelDBClientSource leveldb/leveldb_client.cpp)
++# Use the in-tree library, not a stale /usr/local installation.
++set(LEVELDB_BUILD_TESTS OFF CACHE BOOL "" FORCE)
++set(LEVELDB_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
++set(LEVELDB_INSTALL OFF CACHE BOOL "" FORCE)
++add_subdirectory(../leveldb ${CMAKE_BINARY_DIR}/leveldb)
++set(LevelDBClientSource leveldb/leveldb_client.cpp leveldb/benchmark_snapshots.cpp)
+ add_executable(init_leveldb ${CoreSource} ${LevelDBClientSource} leveldb/init_leveldb.cpp)
+ add_executable(run_leveldb ${CoreSource} ${LevelDBClientSource} leveldb/run_leveldb.cpp)
++target_include_directories(init_leveldb BEFORE PRIVATE ../leveldb/include)
++target_include_directories(run_leveldb BEFORE PRIVATE ../leveldb/include)
+ target_link_libraries(init_leveldb leveldb snappy pthread bpf ${YAML_CPP_LIBRARIES})
+ target_link_libraries(run_leveldb leveldb snappy pthread bpf ${YAML_CPP_LIBRARIES})
+ 
+@@ -91,15 +98,14 @@ add_executable(run_io_trace ${CoreSource} ${IOTraceClientSource} io_trace/run_io
+ target_link_libraries(run_io_trace bpf ${YAML_CPP_LIBRARIES})
+ 
+ 
+-set(RedisClientSource redis/redis_client.cpp)
+-add_executable(init_redis ${CoreSource} ${RedisClientSource} redis/init_redis.cpp)
+-add_executable(run_redis ${CoreSource} ${RedisClientSource} redis/run_redis.cpp)
+-target_link_libraries(init_redis pthread hiredis ${YAML_CPP_LIBRARIES})
+-target_link_libraries(run_redis pthread hiredis ${YAML_CPP_LIBRARIES})
+-
+-set(MemcachedClientSource memcached/memcached_client.cpp)
+-add_executable(init_memcached ${CoreSource} ${MemcachedClientSource} memcached/init_memcached.cpp)
+-add_executable(run_memcached ${CoreSource} ${MemcachedClientSource} memcached/run_memcached.cpp)
+-target_link_libraries(init_memcached pthread memcached ${YAML_CPP_LIBRARIES})
+-target_link_libraries(run_memcached pthread memcached ${YAML_CPP_LIBRARIES})
++# set(RedisClientSource redis/redis_client.cpp)
++# add_executable(init_redis ${CoreSource} ${RedisClientSource} redis/init_redis.cpp)
++# add_executable(run_redis ${CoreSource} ${RedisClientSource} redis/run_redis.cpp)
++# target_link_libraries(init_redis pthread hiredis ${YAML_CPP_LIBRARIES})
++# target_link_libraries(run_redis pthread hiredis ${YAML_CPP_LIBRARIES})
+ 
++# set(MemcachedClientSource memcached/memcached_client.cpp)
++# add_executable(init_memcached ${CoreSource} ${MemcachedClientSource} memcached/init_memcached.cpp)
++# add_executable(run_memcached ${CoreSource} ${MemcachedClientSource} memcached/run_memcached.cpp)
++# target_link_libraries(init_memcached pthread memcached ${YAML_CPP_LIBRARIES})
++# target_link_libraries(run_memcached pthread memcached ${YAML_CPP_LIBRARIES})
+diff --git a/core/include/client.h b/core/include/client.h
+index 51c800fe4b1985a5ac72c993831caa3051c2af9a..e2bf3926ae8808e92bb0096c21a71f0d8d2e817d 100644
+--- a/core/include/client.h
++++ b/core/include/client.h
+@@ -6,6 +6,7 @@
+ #include "workload.h"
+ 
+ struct ClientFactory;
++struct OpMeasurement;
+ 
+ struct Client {
+ 	int id;
+@@ -22,6 +23,7 @@ struct Client {
+ struct ClientFactory {
+ 	virtual Client *create_client() = 0;
+ 	virtual void destroy_client(Client *client) = 0;
++	virtual void diagnostic_snapshot(const char*, const char*, OpMeasurement*) {}
+ };
+ 
+ #endif //YCSB_CLIENT_H
+diff --git a/core/include/measurement.h b/core/include/measurement.h
+index 3cac3811342da8629b1fc2da2d76629be9e3bd6a..8be0f45774327ae24a17c05e1a3d0b410c26d3d4 100644
+--- a/core/include/measurement.h
++++ b/core/include/measurement.h
+@@ -6,6 +6,7 @@
+ #include <chrono>
+ #include <atomic>
+ #include <mutex>
++#include <condition_variable>
+ #include <unordered_map>
+ #include <list>
+ #include <array>
+@@ -16,28 +17,51 @@
+ 
+ 
+ struct OpMeasurement {
++	static constexpr long LATENCY_BUCKET_NS = 10000;     // 10us buckets
++	static constexpr long LATENCY_HIST_MAX_NS = 1000000000; // 1s
++	static constexpr int LATENCY_HIST_BUCKETS =
++		(int)(LATENCY_HIST_MAX_NS / LATENCY_BUCKET_NS) + 2; // includes overflow
++
+ 	std::atomic<long> op_count_arr[NR_OP_TYPE];
+ 	std::chrono::steady_clock::time_point start_time;
+ 	std::chrono::steady_clock::time_point end_time;
+ 
+-	std::atomic<long> rt_op_count_arr[NR_OP_TYPE];
++	// Only the monitor thread updates these cumulative-count snapshots.
++	long rt_previous_op_count[NR_OP_TYPE];
+ 	std::chrono::steady_clock::time_point rt_time;
++	std::mutex start_lock;
++	std::condition_variable start_cv;
++	bool started = false;
+ 
+ 	long max_progress;
+ 	std::atomic<long> cur_progress;
+ 	std::atomic<bool> finished;
+ 	std::atomic<int> nr_active_client;
++	std::atomic<int> nr_enabled_client;
+ 	std::mutex final_result_lock;
+ 
+-	std::unordered_map<int, std::vector<double>[NR_OP_TYPE]> per_client_latency_vec;
+-	std::unordered_map<int, std::vector<long>[NR_OP_TYPE]> per_client_timestamp_vec;
+-	std::vector<double> final_latency_vec[NR_OP_TYPE];
++	std::atomic<unsigned long long> latency_sum_arr[NR_OP_TYPE];
++	std::atomic<unsigned long> latency_hist[NR_OP_TYPE][LATENCY_HIST_BUCKETS];
++
++	/*
++	 * Old per-op latency/timestamp storage. This is intentionally disabled:
++	 * for large traces, storing every completed op costs O(nr_op) memory and
++	 * can OOM the benchmark cgroup.
++	 *
++	 * std::unordered_map<int, std::vector<double>[NR_OP_TYPE]> per_client_latency_vec;
++	 * std::unordered_map<int, std::vector<long>[NR_OP_TYPE]> per_client_timestamp_vec;
++	 * std::vector<double> final_latency_vec[NR_OP_TYPE];
++	 */
+ 
+ 	OpMeasurement();
+ 	void enable_client(int client_id);
+ 	void set_max_progress(long new_max_progress);
+ 
++	// Workers wait at start_measure(); the coordinator opens the gate only
++	// after every worker is ready and the diagnostic begin snapshot is taken.
+ 	void start_measure();
++	void wait_for_clients();
++	void begin_measure();
+ 	void finish_measure();
+ 	void finalize_measure();
+ 
+diff --git a/core/include/worker.h b/core/include/worker.h
+index 32cf6e2395237a224c188bbcc659f59fcd9bf946..3e4d7adcfa3483c45258f9b90ab46c3299d3bdd8 100644
+--- a/core/include/worker.h
++++ b/core/include/worker.h
+@@ -12,7 +12,7 @@
+ #include "workload.h"
+ 
+ void worker_thread_fn(Client *client, Workload *workload, OpMeasurement *measurement, long next_op_interval_ns);
+-void monitor_thread_fn(const char *task, OpMeasurement *measurement, long runtime_seconds);
++void monitor_thread_fn(const char *task, OpMeasurement *measurement, long runtime_seconds, ClientFactory *factory);
+ 
+ void run_workload_with_op_measurement(const char *task, ClientFactory *factory, Workload **workload_arr,
+                                       int nr_thread, long nr_op, long runtime_seconds, long max_progress, long next_op_interval_ns,
+@@ -29,8 +29,8 @@ void run_latest_workload_with_op_measurement(const char *task, ClientFactory *fa
+                                              int nr_thread, double read_ratio, double zipfian_constant, long nr_op, long runtime_seconds, long next_op_interval_ns,
+                                              const char *latency_file);
+ void run_trace_workload_with_op_measurement(const char *task, ClientFactory *factory, long key_size, long value_size,
+-                                            int nr_thread, std::string trace_file, std::string trace_type, long runtime_seconds,
+-                                            long next_op_interval_ns, const char *latency_file);
++                                            int nr_thread, std::string trace_file, std::string trace_type, long nr_op, long runtime_seconds,
++                                            bool trace_limit_nr_op, long next_op_interval_ns, const char *latency_file);
+ 
+ void run_init_trace_workload_with_op_measurement(const char *task, ClientFactory *factory, long key_size, long value_size, std::string trace_file, std::string trace_type);
+ #endif //YCSB_WORKER_H
+diff --git a/core/include/workload.h b/core/include/workload.h
+index 4467286a8f3ddecbfcdbdb219fc0f88807fd4fe3..7d4cd53e3dd64f95ab3e8759878e6aaec6520993 100644
+--- a/core/include/workload.h
++++ b/core/include/workload.h
+@@ -2,366 +2,406 @@
+ #define YCSB_WORKLOAD_H
+ 
+ #include <cerrno>
+-#include <cstring>
+-#include <cstdlib>
+-#include <cstdio>
+ #include <cmath>
+-#include <stdexcept>
+-#include <numeric>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
+ #include <fstream>
+-#include <string>
+-#include <sstream>
+ #include <list>
+-#include <vector>
+-#include <mutex>
+ #include <memory>
++#include <mutex>
++#include <numeric>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <unistd.h>
++#include <vector>
+ 
+-enum OperationType {
+-	UPDATE = 0,
+-	INSERT,
+-	READ,
+-	SCAN,
+-	READ_MODIFY_WRITE,
+-	NR_OP_TYPE,
++enum OperationType
++{
++  UPDATE = 0,
++  INSERT,
++  READ,
++  SCAN,
++  READ_MODIFY_WRITE,
++  NR_OP_TYPE,
+ };
+ 
+ extern const char* operation_type_name[];
+ 
+-struct Operation {
+-	OperationType type;
+-	char *key_buffer;
+-	char *value_buffer;  /* for UPDATE, INSERT, and READ_MODIFY_WRITE */
+-	long value_buffer_size;
+-	char *reply_value_buffer;  /* for READ */
+-	long scan_length;  /* for SCAN */
+-	bool is_last_op;
++struct Operation
++{
++  OperationType type;
++  char* key_buffer;
++  char* value_buffer; /* for UPDATE, INSERT, and READ_MODIFY_WRITE */
++  long value_buffer_size;
++  char* reply_value_buffer; /* for READ */
++  long scan_length;         /* for SCAN */
++  bool is_last_op;
+ };
+ 
+-struct OpProportion {
+-	float op[NR_OP_TYPE];
++struct OpProportion
++{
++  float op[NR_OP_TYPE];
+ };
+ 
+-struct Workload {
+-	long key_size;
+-	long value_size;
+-	bool record_keys = false;
+-	std::vector<unsigned long> recorded_keys;
++struct Workload
++{
++  long key_size;
++  long value_size;
++  bool record_keys = false;
++  std::vector<unsigned long> recorded_keys;
+ 
+-	Workload(long key_size, long value_size);
+-	virtual void next_op(Operation *op) = 0;
+-	virtual bool has_next_op() = 0;
++  Workload(long key_size, long value_size);
++  virtual void next_op(Operation* op) = 0;
++  virtual bool has_next_op() = 0;
+ 
+ protected:
+-	static long generate_random_long(unsigned int *seedp);
+-	static double generate_random_double(unsigned int *seedp);
++  static long generate_random_long(unsigned int* seedp);
++  static double generate_random_double(unsigned int* seedp);
+ };
+ 
+-struct UniformWorkload : public Workload {
+-	/* configuration */
+-	long nr_entry;
+-	long nr_op;
+-	long scan_length;
+-	struct OpProportion op_prop;
++struct UniformWorkload : public Workload
++{
++  /* configuration */
++  long nr_entry;
++  long nr_op;
++  long scan_length;
++  struct OpProportion op_prop;
+ 
+-	/* constants */
+-	static constexpr int key_format_len = 64;
++  /* constants */
++  static constexpr int key_format_len = 64;
+ 
+-	/* states */
+-	unsigned int seed;
+-	long cur_nr_op;
+-	char key_format[key_format_len];
++  /* states */
++  unsigned int seed;
++  long cur_nr_op;
++  char key_format[key_format_len];
+ 
+-	UniformWorkload(long key_size, long value_size, long scan_length, long nr_entry, long nr_op, struct OpProportion op_prop, unsigned int seed);
+-	void next_op(Operation *op) override;
+-	bool has_next_op() override;
++  UniformWorkload(long key_size, long value_size, long scan_length, long nr_entry, long nr_op, struct OpProportion op_prop, unsigned int seed);
++  void next_op(Operation* op) override;
++  bool has_next_op() override;
+ 
+ private:
+-	void generate_key_string(char *key_buffer, long key);
+-	void generate_value_string(char *value_buffer);
++  void generate_key_string(char* key_buffer, long key);
++  void generate_value_string(char* value_buffer);
+ };
+ 
+-struct ZipfianWorkload : public Workload {
+-	/* configuration */
+-	long nr_entry;
+-	long nr_op;
+-	long scan_length;
+-	struct OpProportion op_prop;
+-	double zipfian_constant;
+-	//int scan_worker_count;
+-	//bool do_only_scans = false;
+-
+-	/* constants */
+-	static constexpr int key_format_len = 64;
+-
+-	/* states */
+-	unsigned int seed;
+-	long cur_nr_op;
+-	char key_format[key_format_len];
+-
+-	double zetan;
+-	double theta;
+-	double zeta2theta;
+-	double alpha;
+-	double eta;
+-
+-	ZipfianWorkload(long key_size, long value_size, long scan_length, long nr_entry, long nr_op, struct OpProportion op_prop, double zipfian_constant, unsigned int seed);
+-	void next_op(Operation *op) override;
+-	bool has_next_op() override;
+-	ZipfianWorkload *clone(unsigned int new_seed);
++struct ZipfianWorkload : public Workload
++{
++  /* configuration */
++  long nr_entry;
++  long nr_op;
++  long scan_length;
++  struct OpProportion op_prop;
++  double zipfian_constant;
++  // int scan_worker_count;
++  // bool do_only_scans = false;
++
++  /* constants */
++  static constexpr int key_format_len = 64;
++
++  /* states */
++  unsigned int seed;
++  long cur_nr_op;
++  char key_format[key_format_len];
++
++  double zetan;
++  double theta;
++  double zeta2theta;
++  double alpha;
++  double eta;
++
++  ZipfianWorkload(long key_size, long value_size, long scan_length, long nr_entry, long nr_op, struct OpProportion op_prop, double zipfian_constant, unsigned int seed);
++  void next_op(Operation* op) override;
++  bool has_next_op() override;
++  ZipfianWorkload* clone(unsigned int new_seed);
+ 
+ private:
+-	static unsigned long fnv1_64_hash(unsigned long value);
+-	unsigned long generate_zipfian_random_ulong(bool hash);
+-	void generate_key_string(char *key_buffer, unsigned long key);
+-	void generate_value_string(char *value_buffer);
++  static unsigned long fnv1_64_hash(unsigned long value);
++  unsigned long generate_zipfian_random_ulong(bool hash);
++  void generate_key_string(char* key_buffer, unsigned long key);
++  void generate_value_string(char* value_buffer);
+ };
+ 
+-struct InitWorkload : public Workload {
+-	/* configuration */
+-	long nr_entry;
+-	long start_key;
++struct InitWorkload : public Workload
++{
++  /* configuration */
++  long nr_entry;
++  long start_key;
+ 
+-	/* constants */
+-	static constexpr int key_format_len = 64;
++  /* constants */
++  static constexpr int key_format_len = 64;
+ 
+-	/* states */
+-	unsigned int seed;
+-	long cur_nr_entry;
+-	char key_format[key_format_len];
+-	std::vector<unsigned long> key_shuffle;
+-	std::mutex lock;
++  /* states */
++  unsigned int seed;
++  long cur_nr_entry;
++  char key_format[key_format_len];
++  std::vector<unsigned long> key_shuffle;
++  std::mutex lock;
+ 
++  InitWorkload(long nr_entry, long start_key, long key_size, long value_size, unsigned int seed);
++  void next_op(Operation* op) override;
++  bool has_next_op() override;
+ 
+-	InitWorkload(long nr_entry, long start_key, long key_size, long value_size, unsigned int seed);
+-	void next_op(Operation *op) override;
+-	bool has_next_op() override;
+ private:
+-	bool has_next_op_unsafe();
+-	void generate_key_string(char *key_buffer, long key);
+-	void generate_value_string(char *value_buffer);
++  bool has_next_op_unsafe();
++  void generate_key_string(char* key_buffer, long key);
++  void generate_value_string(char* value_buffer);
+ };
+ 
+-struct LatestWorkload : public Workload {
+-	/* configuration */
+-	long nr_entry;
+-	long nr_op;
+-	double read_ratio;
+-	double zipfian_constant;
+-
+-	/* constants */
+-	static constexpr int key_format_len = 64;
+-
+-	/* states */
+-	unsigned int seed;
+-	long cur_nr_op;
+-	unsigned long cur_ack_key;
+-	char key_format[key_format_len];
+-
+-	double zetan;
+-	double theta;
+-	double zeta2theta;
+-	double alpha;
+-	double eta;
+-
+-	LatestWorkload(long key_size, long value_size, long nr_entry, long nr_op, double read_ratio, double zipfian_constant, unsigned int seed);
+-	void next_op(Operation *op) override;
+-	bool has_next_op() override;
+-	LatestWorkload *clone(unsigned int new_seed);
++struct LatestWorkload : public Workload
++{
++  /* configuration */
++  long nr_entry;
++  long nr_op;
++  double read_ratio;
++  double zipfian_constant;
++
++  /* constants */
++  static constexpr int key_format_len = 64;
++
++  /* states */
++  unsigned int seed;
++  long cur_nr_op;
++  unsigned long cur_ack_key;
++  char key_format[key_format_len];
++
++  double zetan;
++  double theta;
++  double zeta2theta;
++  double alpha;
++  double eta;
++
++  LatestWorkload(long key_size, long value_size, long nr_entry, long nr_op, double read_ratio, double zipfian_constant, unsigned int seed);
++  void next_op(Operation* op) override;
++  bool has_next_op() override;
++  LatestWorkload* clone(unsigned int new_seed);
+ 
+ private:
+-	static unsigned long fnv1_64_hash(unsigned long value);
+-	unsigned long generate_zipfian_random_ulong(bool hash);
+-	void generate_key_string(char *key_buffer, unsigned long key);
+-	void generate_value_string(char *value_buffer);
++  static unsigned long fnv1_64_hash(unsigned long value);
++  unsigned long generate_zipfian_random_ulong(bool hash);
++  void generate_key_string(char* key_buffer, unsigned long key);
++  void generate_value_string(char* value_buffer);
+ };
+ 
+-struct TraceIterator {
+-	TraceIterator(std::string trace_path, std::string trace_type) {
+-		// Load the trace file lines into memory
+-		this->trace_type = trace_type;
+-		this->trace_path = trace_path;
+-		if (trace_type != "google_bench" && trace_type != "twitter_init" && trace_type != "twitter_bench") {
+-			throw std::invalid_argument("Unsupported trace type: " + trace_type);
+-		}
+-		// Count lines in file
+-		int line_count = 0;
+-		std::string line;
+-		std::ifstream count_file(trace_path);
+-		if (!count_file.is_open()) {
+-			throw std::invalid_argument("Failed to open trace file: " + trace_path);
+-		}
+-		while (std::getline(count_file, line)) {
+-			line_count++;
+-		}
+-		count_file.close();
+-		this->_nr_op = line_count;
+-		std::ifstream trace_file(trace_path);
+-		if (!trace_file.is_open()) {
+-			throw std::invalid_argument("Failed to open trace file: " + trace_path);
+-		}
+-		this->trace_file = std::move(trace_file);
+-	}
+-
+-	bool has_next_op() {
+-		std::lock_guard<std::mutex> guard(lock);
+-		return !trace_file.eof();
+-	}
+-
+-	int64_t nr_op() {
+-		return this->_nr_op;
+-	}
+-
+-	bool next_op_google_bench(Operation *op) {
+-		// Get the next line. The format is:
+-		// <operation> <key>
+-		// Split into tokens
+-		// Generate the operation
+-		std::string line;
+-		{
+-			std::lock_guard<std::mutex> guard(lock);
+-			if (!std::getline(trace_file, line)) {
+-				fprintf(stderr, "End of trace file\n");
+-				return false;
+-			}
+-
+-			std::istringstream iss(line);
+-			std::vector<std::string> tokens;
+-			std::string token;
+-			while (iss >> token) {
+-				tokens.push_back(token);
+-			}
+-
+-			if (tokens.size() != 2) {
+-				throw std::runtime_error("Invalid trace file format, got " + std::to_string(tokens.size()) + " tokens: " + line);
+-			}
+-
+-			if (tokens[0] == "READ") {
+-				op->type = READ;
+-			} else if (tokens[0] == "WRITE") {
+-				op->type = INSERT;
+-			} else {
+-				throw std::runtime_error("Unsupported operation type in trace file");
+-			}
+-			strcpy(op->key_buffer, tokens[1].c_str());
+-			return true;
+-		}
+-	}
+-
+-	bool next_op_twitter_init(Operation *op) {
+-		// Get the next line. The format is:
+-		// <key>
+-		std::string line;
+-		{
+-			std::lock_guard<std::mutex> guard(lock);
+-			if (!std::getline(trace_file, line)) {
+-				fprintf(stderr, "End of trace file\n");
+-				return false;
+-			}
+-
+-			std::istringstream iss(line);
+-			std::vector<std::string> tokens;
+-			std::string token;
+-			while (iss >> token) {
+-				tokens.push_back(token);
+-			}
+-
+-			if (tokens.size() != 1) {
+-				throw std::runtime_error("Invalid trace file format, got " + std::to_string(tokens.size()) + " tokens: " + line);
+-			}
+-
+-			op->type = INSERT;
+-			strcpy(op->key_buffer, tokens[0].c_str());
+-			return true;
+-		}
+-	}
+-
+-
+-	bool next_op_twitter_bench(Operation *op) {
+-		// Get the next line. The format is:
+-		// <operation> <key>
+-		// Operation can be get, insert, update
+-		std::string line;
+-		{
+-			std::lock_guard<std::mutex> guard(lock);
+-			if (!std::getline(trace_file, line)) {
+-				fprintf(stderr, "End of trace file\n");
+-				return false;
+-			}
+-
+-			std::istringstream iss(line);
+-			std::vector<std::string> tokens;
+-			std::string token;
+-			while (iss >> token) {
+-				tokens.push_back(token);
+-			}
+-
+-			if (tokens.size() != 2) {
+-				throw std::runtime_error("Invalid trace file format, got " + std::to_string(tokens.size()) + " tokens: " + line);
+-			}
+-
+-			if (tokens[0] == "get") {
+-				op->type = READ;
+-			} else if (tokens[0] == "insert") {
+-				op->type = INSERT;
+-			} else if (tokens[0] == "update") {
+-				op->type = UPDATE;
+-			}
+-			else {
+-				throw std::runtime_error("Unsupported operation type in trace file: " + tokens[0]);
+-			}
+-			// Check that key size is correct
+-			strcpy(op->key_buffer, tokens[1].c_str());
+-			return true;
+-		}
+-	}
+-
+-
+-	bool next_op(Operation *op) {
+-		if (this->trace_type == "google_bench") {
+-			return next_op_google_bench(op);
+-		} else if (this->trace_type == "twitter_init") {
+-			return next_op_twitter_init(op);
+-		} else if (this->trace_type == "twitter_bench") {
+-			return next_op_twitter_bench(op);
+-		} else {
+-			throw std::runtime_error("Unsupported trace type: " + this->trace_type);
+-		}
+-	}
++struct TraceIterator
++{
++  TraceIterator(std::string trace_path, std::string trace_type)
++  {
++    this->trace_type = trace_type;
++    this->trace_path = trace_path;
++    if (trace_type != "google_bench" && trace_type != "twitter_init" && trace_type != "twitter_bench")
++    {
++      throw std::invalid_argument("Unsupported trace type: " + trace_type);
++    }
++    std::ifstream trace_file(trace_path);
++    if (!trace_file.is_open())
++    {
++      throw std::invalid_argument("Failed to open trace file: " + trace_path);
++    }
++    trace_file.seekg(0, std::ios::end);
++    file_size = trace_file.tellg();
++    trace_file.seekg(0, std::ios::beg);
++    this->_nr_op = file_size / 40;
++    this->trace_file = std::move(trace_file);
++
++    trace_fd = ::open(trace_path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (trace_fd >= 0)
++    {
++      (void)posix_fadvise(trace_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
++    }
++  }
++
++  ~TraceIterator()
++  {
++    advise_consumed_trace_locked(true);
++    if (trace_fd >= 0)
++      ::close(trace_fd);
++  }
++
++  bool has_next_op()
++  {
++    std::lock_guard<std::mutex> guard(lock);
++    return stage_ops_remaining != 0 && !trace_file.eof();
++  }
++
++  void set_stage_op_limit(int64_t nr_op)
++  {
++    std::lock_guard<std::mutex> guard(lock);
++    stage_ops_remaining = nr_op > 0 ? nr_op : -1;
++  }
++
++  int64_t nr_op()
++  {
++    return this->_nr_op;
++  }
++
++  bool next_op_google_bench(Operation* op)
++  {
++    std::lock_guard<std::mutex> guard(lock);
++    if (stage_ops_remaining == 0)
++      return false;
++    if (!std::getline(trace_file, _line_buf))
++    {
++      fprintf(stderr, "End of trace file\n");
++      return false;
++    }
++    account_stage_op_locked();
++    advise_consumed_trace_locked(false);
++
++    size_t sp = _line_buf.find(' ');
++    if (sp == std::string::npos)
++      throw std::runtime_error("Invalid trace file format: " + _line_buf);
++
++    if (_line_buf[0] == 'R')
++      op->type = READ;
++    else if (_line_buf[0] == 'W')
++      op->type = INSERT;
++    else
++      throw std::runtime_error("Unsupported operation type in trace file: " + _line_buf.substr(0, sp));
++
++    strcpy(op->key_buffer, _line_buf.c_str() + sp + 1);
++    return true;
++  }
++
++  bool next_op_twitter_init(Operation* op)
++  {
++    std::lock_guard<std::mutex> guard(lock);
++    if (stage_ops_remaining == 0)
++      return false;
++    if (!std::getline(trace_file, _line_buf))
++    {
++      fprintf(stderr, "End of trace file\n");
++      return false;
++    }
++    account_stage_op_locked();
++    advise_consumed_trace_locked(false);
++
++    op->type = INSERT;
++    strcpy(op->key_buffer, _line_buf.c_str());
++    return true;
++  }
++
++  bool next_op_twitter_bench(Operation* op)
++  {
++    std::lock_guard<std::mutex> guard(lock);
++    if (stage_ops_remaining == 0)
++      return false;
++    if (!std::getline(trace_file, _line_buf))
++    {
++      fprintf(stderr, "End of trace file\n");
++      return false;
++    }
++    account_stage_op_locked();
++    advise_consumed_trace_locked(false);
++
++    size_t sp = _line_buf.find(' ');
++    if (sp == std::string::npos)
++      throw std::runtime_error("Invalid trace file format: " + _line_buf);
++
++    if (_line_buf[0] == 'g')
++      op->type = READ;
++    else if (_line_buf[0] == 'i')
++      op->type = INSERT;
++    else if (_line_buf[0] == 'u')
++      op->type = UPDATE;
++    else
++      throw std::runtime_error("Unsupported operation type in trace file: " + _line_buf.substr(0, sp));
++
++    strcpy(op->key_buffer, _line_buf.c_str() + sp + 1);
++    return true;
++  }
++
++  bool next_op(Operation* op)
++  {
++    if (this->trace_type == "google_bench")
++    {
++      return next_op_google_bench(op);
++    }
++    else if (this->trace_type == "twitter_init")
++    {
++      return next_op_twitter_init(op);
++    }
++    else if (this->trace_type == "twitter_bench")
++    {
++      return next_op_twitter_bench(op);
++    }
++    else
++    {
++      throw std::runtime_error("Unsupported trace type: " + this->trace_type);
++    }
++  }
++
+ private:
+-	// line list iterator
+-	std::ifstream trace_file;
+-	std::mutex lock;
+-	std::string trace_type;
+-	std::string trace_path;
+-	int _nr_op;
++  void account_stage_op_locked()
++  {
++    if (stage_ops_remaining > 0)
++      --stage_ops_remaining;
++  }
++
++  void advise_consumed_trace_locked(bool force)
++  {
++    if (trace_fd < 0)
++      return;
++
++    int64_t current_offset = file_size;
++    std::streampos pos = trace_file.tellg();
++    if (pos != std::streampos(-1))
++      current_offset = static_cast<int64_t>(pos);
++    else if (!force)
++      return;
++
++    int64_t safe_offset = force ? current_offset : current_offset - fadvise_keep_bytes;
++    if (safe_offset <= last_fadvise_offset)
++      return;
++
++    int64_t len = safe_offset - last_fadvise_offset;
++    if (!force && len < fadvise_chunk_bytes)
++      return;
++
++    (void)posix_fadvise(trace_fd, last_fadvise_offset, len, POSIX_FADV_DONTNEED);
++    last_fadvise_offset = safe_offset;
++  }
++
++  std::ifstream trace_file;
++  std::mutex lock;
++  std::string trace_type;
++  std::string trace_path;
++  std::string _line_buf;
++  int64_t _nr_op;
++  int64_t file_size = 0;
++  int64_t stage_ops_remaining = -1;
++  int trace_fd = -1;
++  int64_t last_fadvise_offset = 0;
++  static constexpr int64_t fadvise_chunk_bytes = 8LL * 1024 * 1024;
++  static constexpr int64_t fadvise_keep_bytes = 1LL * 1024 * 1024;
+ };
+ 
++struct TraceWorkload : public Workload
++{
++  /* configuration */
++  long nr_op;
++  unsigned int seed;
+ 
+-struct TraceWorkload : public Workload {
+-	/* configuration */
+-	long nr_op;
+-	unsigned int seed;
+-
+-	std::string trace_path; // unused now
+-	TraceIterator* trace_iterator;
++  std::string trace_path; // unused now
++  TraceIterator* trace_iterator;
+ 
+-	/* states */
++  /* states */
+ 
+-	TraceWorkload(long key_size, long value_size, std::string trace_path, unsigned int seed);
+-	void next_op(Operation *op) override;
+-	bool has_next_op() override;
++  TraceWorkload(long key_size, long value_size, std::string trace_path, unsigned int seed);
++  void next_op(Operation* op) override;
++  bool has_next_op() override;
+ 
+ private:
+-	void generate_value_string(char *value_buffer);
++  void generate_value_string(char* value_buffer);
+ };
+ 
+-struct InitTraceWorkload : public TraceWorkload {
+-    InitTraceWorkload(long key_size, long value_size, std::string trace_path, std::string trace_type);
+-    void next_op(Operation *op);
+-	bool has_next_op();
+-
++struct InitTraceWorkload : public TraceWorkload
++{
++  InitTraceWorkload(long key_size, long value_size, std::string trace_path, std::string trace_type);
++  void next_op(Operation* op);
++  bool has_next_op();
+ };
+ 
+-
+-
+-#endif //YCSB_WORKLOAD_H
++#endif // YCSB_WORKLOAD_H
+diff --git a/core/measurement.cpp b/core/measurement.cpp
+index 611a59ffd63ee9ff198ad358b9ac68ee8482533e..13c800b18547587a2c3fe46ab171c11060db0754 100644
+--- a/core/measurement.cpp
++++ b/core/measurement.cpp
+@@ -3,18 +3,30 @@
+ OpMeasurement::OpMeasurement() {
+ 	for (int i = 0; i < NR_OP_TYPE; ++i) {
+ 		this->op_count_arr[i] = 0;
+-		this->rt_op_count_arr[i] = 0;
++		this->rt_previous_op_count[i] = 0;
++		this->latency_sum_arr[i] = 0;
++		for (int bucket = 0; bucket < LATENCY_HIST_BUCKETS; ++bucket) {
++			this->latency_hist[i][bucket] = 0;
++		}
+ 	}
+ 	this->cur_progress = 0;
++	this->max_progress = 0;
+ 	this->finished = false;
+ 	this->final_result_lock.lock();
+ 	this->nr_active_client = 0;
++	this->nr_enabled_client = 0;
+ }
+ 
+ void OpMeasurement::enable_client(int client_id) {
+-	/* trigger unordered_map allocation for client_id */
+-	this->per_client_latency_vec[client_id][0].clear();
+-	this->per_client_timestamp_vec[client_id][0].clear();
++	(void)client_id;
++	this->nr_enabled_client++;
++
++	/*
++	 * Old per-op latency/timestamp storage:
++	 *
++	 * this->per_client_latency_vec[client_id][0].clear();
++	 * this->per_client_timestamp_vec[client_id][0].clear();
++	 */
+ }
+ 
+ void OpMeasurement::set_max_progress(long new_max_progress) {
+@@ -22,43 +34,73 @@ void OpMeasurement::set_max_progress(long new_max_progress) {
+ }
+ 
+ void OpMeasurement::start_measure() {
+-	unsigned long total_nr_client = this->per_client_latency_vec.size();
+-	int prev_nr_active_client = this->nr_active_client.fetch_add(1);
+-	if (prev_nr_active_client == total_nr_client - 1) {
++	std::unique_lock<std::mutex> lock(this->start_lock);
++	this->nr_active_client.fetch_add(1);
++	this->start_cv.notify_all();
++	this->start_cv.wait(lock, [this] { return this->started; });
++}
++
++void OpMeasurement::wait_for_clients() {
++	std::unique_lock<std::mutex> lock(this->start_lock);
++	this->start_cv.wait(lock, [this] {
++		return this->nr_active_client.load() == this->nr_enabled_client.load();
++	});
++}
++
++void OpMeasurement::begin_measure() {
++	{
++		std::lock_guard<std::mutex> lock(this->start_lock);
+ 		this->start_time = std::chrono::steady_clock::now();
+-		this->rt_time = std::chrono::steady_clock::now();
++		this->rt_time = this->start_time;
++		this->started = true;
+ 	}
++	this->start_cv.notify_all();
+ }
+ 
+ void OpMeasurement::finish_measure() {
+-	unsigned long total_nr_client = this->per_client_latency_vec.size();
+ 	int prev_nr_active_client = this->nr_active_client.fetch_sub(1);
+-	if (prev_nr_active_client == total_nr_client) {
+-		this->finished.store(true);
++	if (prev_nr_active_client == 1) {
+ 		this->end_time = std::chrono::steady_clock::now();
++		this->finished.store(true);
+ 	}
+ }
+ 
+ void OpMeasurement::finalize_measure() {
+-	for (int i = 0; i < NR_OP_TYPE; ++i) {
+-		for (const auto& client_vec : this->per_client_latency_vec) {
+-			this->final_latency_vec[i].insert(this->final_latency_vec[i].end(), client_vec.second[i].begin(), client_vec.second[i].end());
+-		}
+-		std::sort(this->final_latency_vec[i].begin(), this->final_latency_vec[i].end());
+-	}
++	/*
++	 * Old per-op latency/timestamp storage:
++	 *
++	 * for (int i = 0; i < NR_OP_TYPE; ++i) {
++	 * 	for (const auto& client_vec : this->per_client_latency_vec) {
++	 * 		this->final_latency_vec[i].insert(this->final_latency_vec[i].end(), client_vec.second[i].begin(), client_vec.second[i].end());
++	 * 	}
++	 * 	std::sort(this->final_latency_vec[i].begin(), this->final_latency_vec[i].end());
++	 * }
++	 */
+ 	this->final_result_lock.unlock();
+ }
+ 
+ void OpMeasurement::record_op(OperationType type, double latency, int id) {
+-	if (this->per_client_latency_vec.size() != this->nr_active_client.load())
+-		return;
+-	long duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
+-		std::chrono::steady_clock::now() - this->start_time
+-	).count();
+-	++this->op_count_arr[type];
+-	++this->rt_op_count_arr[type];
+-	this->per_client_latency_vec[id][type].push_back(latency);
+-	this->per_client_timestamp_vec[id][type].push_back(duration);
++	(void)id;
++
++	unsigned long long latency_ns = latency > 0 ? (unsigned long long) latency : 0;
++	unsigned long bucket = latency_ns / LATENCY_BUCKET_NS;
++	if (bucket >= LATENCY_HIST_BUCKETS)
++		bucket = LATENCY_HIST_BUCKETS - 1;
++	this->latency_sum_arr[type].fetch_add(latency_ns, std::memory_order_relaxed);
++	this->latency_hist[type][bucket].fetch_add(1, std::memory_order_relaxed);
++	// Every completed operation has one latency sample, including operations
++	// already in flight when runtime expiry requests a stop.
++	this->op_count_arr[type].fetch_add(1, std::memory_order_relaxed);
++
++	/*
++	 * Old per-op latency/timestamp storage:
++	 *
++	 * long duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
++	 * 	std::chrono::steady_clock::now() - this->start_time
++	 * ).count();
++	 * this->per_client_latency_vec[id][type].push_back(latency);
++	 * this->per_client_timestamp_vec[id][type].push_back(duration);
++	 */
+ }
+ 
+ void OpMeasurement::record_progress(long progress_delta) {
+@@ -66,59 +108,65 @@ void OpMeasurement::record_progress(long progress_delta) {
+ }
+ 
+ long OpMeasurement::get_op_count(OperationType type) {
+-	return this->op_count_arr[type];
++	return this->op_count_arr[type].load(std::memory_order_relaxed);
+ }
+ 
+ double OpMeasurement::get_throughput(OperationType type) {
+-	long duration = std::chrono::duration_cast<std::chrono::microseconds>(
++	double duration = std::chrono::duration<double>(
+ 		this->end_time - this->start_time
+ 	).count();
+-	return ((double) this->op_count_arr[type]) * 1000000 / duration;
++	return duration > 0 ? static_cast<double>(this->get_op_count(type)) / duration : 0;
+ }
+ 
+ void OpMeasurement::get_rt_throughput(double *throughput_arr) {
+-	if (this->per_client_latency_vec.size() != this->nr_active_client.load()) {
+-		/* not all the clients have started */
+-		for (int i = 0; i < NR_OP_TYPE; ++i) {
+-			throughput_arr[i] = 0;
+-		}
+-		return;
+-	}
+ 	std::chrono::steady_clock::time_point cur_time = std::chrono::steady_clock::now();
+-	long duration = std::chrono::duration_cast<std::chrono::microseconds>(
++	double duration = std::chrono::duration<double>(
+ 		cur_time - this->rt_time
+ 	).count();
+ 	for (int i = 0; i < NR_OP_TYPE; ++i) {
+-		throughput_arr[i] = ((double) this->rt_op_count_arr[i].exchange(0)) * 1000000 / duration;
++		long count = this->get_op_count((OperationType)i);
++		throughput_arr[i] = duration > 0
++			? static_cast<double>(count - this->rt_previous_op_count[i]) / duration : 0;
++		if (duration > 0)
++			this->rt_previous_op_count[i] = count;
+ 	}
+-	this->rt_time = cur_time;
++	if (duration > 0)
++		this->rt_time = cur_time;
+ }
+ 
+ double OpMeasurement::get_progress_percent() {
+-	return ((double) this->cur_progress) / ((double) this->max_progress);
++	return this->max_progress > 0
++		? ((double) this->cur_progress) / ((double) this->max_progress) : 0;
+ }
+ 
+ double OpMeasurement::get_latency_average(OperationType type) {
+-	if (this->final_latency_vec[type].empty()) {
++	long count = this->get_op_count(type);
++	if (count == 0) {
+ 		return 0;
+ 	}
+-	double latency_sum = std::accumulate(this->final_latency_vec[type].begin(), this->final_latency_vec[type].end(), 0.0);
+-	return latency_sum / (double) this->final_latency_vec[type].size();
++	unsigned long long latency_sum = this->latency_sum_arr[type].load(std::memory_order_relaxed);
++	return (double) latency_sum / (double) count;
+ }
+ 
+ double OpMeasurement::get_latency_percentile(OperationType type, float percentile) {
+-	if (this->final_latency_vec[type].empty()) {
++	long count = this->get_op_count(type);
++	if (count == 0) {
+ 		return 0;
+ 	}
+-	double exact_index = (double)(this->final_latency_vec[type].size() - 1) * percentile;
+-	double left_index = floor(exact_index);
+-	double right_index = ceil(exact_index);
+-
+-	double left_value = this->final_latency_vec[type][(unsigned long) left_index];
+-	double right_value = this->final_latency_vec[type][(unsigned long) right_index];
+-
+-	double value = left_value + (exact_index - left_index) * (right_value - left_value);
+-	return value;
++	unsigned long target = (unsigned long)ceil((double)count * (double)percentile);
++	if (target == 0)
++		target = 1;
++
++	unsigned long cumulative = 0;
++	for (int bucket = 0; bucket < LATENCY_HIST_BUCKETS; ++bucket) {
++		cumulative += this->latency_hist[type][bucket].load(std::memory_order_relaxed);
++		if (cumulative >= target) {
++			if (bucket == LATENCY_HIST_BUCKETS - 1)
++				return (double)LATENCY_HIST_MAX_NS;
++			return (double)((bucket + 1) * LATENCY_BUCKET_NS);
++		}
++	}
++	return (double)LATENCY_HIST_MAX_NS;
+ }
+ 
+ void OpMeasurement::save_latency(const char *path) {
+@@ -128,18 +176,36 @@ void OpMeasurement::save_latency(const char *path) {
+ 		        path);
+ 		throw std::invalid_argument("failed to open latency file");
+ 	}
+-	fprintf(file, "Timestamp (ns),Client ID,Operation,Latency (ns)\n");
+-	for (auto& client_it : this->per_client_latency_vec) {
+-		int id = client_it.first;
+-		for (int op = 0; op < NR_OP_TYPE; ++op) {
+-			for (size_t i = 0; i < this->per_client_latency_vec[id][op].size(); ++i) {
+-				fprintf(file, "%ld,%d,%s,%f\n",
+-				        this->per_client_timestamp_vec[id][op][i],
+-				        id,
+-				        operation_type_name[op],
+-				        this->per_client_latency_vec[id][op][i]);
+-			}
++	fprintf(file, "Operation,Bucket Upper Bound (ns),Count\n");
++	for (int op = 0; op < NR_OP_TYPE; ++op) {
++		for (int bucket = 0; bucket < LATENCY_HIST_BUCKETS; ++bucket) {
++			unsigned long count = this->latency_hist[op][bucket].load(std::memory_order_relaxed);
++			if (count == 0)
++				continue;
++			unsigned long upper_bound =
++				bucket == LATENCY_HIST_BUCKETS - 1
++					? LATENCY_HIST_MAX_NS
++					: (unsigned long)((bucket + 1) * LATENCY_BUCKET_NS);
++			fprintf(file, "%s,%lu,%lu\n", operation_type_name[op], upper_bound, count);
+ 		}
+ 	}
++
++	/*
++	 * Old per-op latency/timestamp storage:
++	 *
++	 * fprintf(file, "Timestamp (ns),Client ID,Operation,Latency (ns)\n");
++	 * for (auto& client_it : this->per_client_latency_vec) {
++	 * 	int id = client_it.first;
++	 * 	for (int op = 0; op < NR_OP_TYPE; ++op) {
++	 * 		for (size_t i = 0; i < this->per_client_latency_vec[id][op].size(); ++i) {
++	 * 			fprintf(file, "%ld,%d,%s,%f\n",
++	 * 			        this->per_client_timestamp_vec[id][op][i],
++	 * 			        id,
++	 * 			        operation_type_name[op],
++	 * 			        this->per_client_latency_vec[id][op][i]);
++	 * 		}
++	 * 	}
++	 * }
++	 */
+ 	fclose(file);
+ }
+diff --git a/core/worker.cpp b/core/worker.cpp
+index a1104bfbb9aff08829a9777d6e7f9a1dede5acda..e22209b2d9807f7f21703d4986ee3e7d97e2aeb2 100644
+--- a/core/worker.cpp
++++ b/core/worker.cpp
+@@ -1,265 +1,331 @@
++#include "worker.h"
+ #include <chrono>
+ #include <thread>
+-#include "worker.h"
+ 
+-void worker_thread_fn(Client *client, Workload *workload, OpMeasurement *measurement, long next_op_interval_ns) {
+-	Operation op;
+-	op.key_buffer = new char[workload->key_size];
+-	op.value_buffer = new char[workload->value_size];
+-	op.value_buffer_size = workload->value_size;
+-	std::chrono::steady_clock::time_point start_time, finish_time;
+-	std::chrono::steady_clock::time_point next_op_time = std::chrono::steady_clock::now();
++void worker_thread_fn(Client* client, Workload* workload, OpMeasurement* measurement, long next_op_interval_ns)
++{
++  Operation op;
++  op.key_buffer = new char[workload->key_size];
++  op.value_buffer = new char[workload->value_size];
++  op.value_buffer_size = workload->value_size;
++  std::chrono::steady_clock::time_point start_time, finish_time;
+ 
+-	// If the workload has scans:
+-	// - Check the scan_worker_count field in the workload object.
+-	// - If it's zero, do nothing.
+-	// - If it's greater than zero, check the worker's id number. If it's less
+-	//   than the scan_worker_count, the worker should perform only scans.
++  // If the workload has scans:
++  // - Check the scan_worker_count field in the workload object.
++  // - If it's zero, do nothing.
++  // - If it's greater than zero, check the worker's id number. If it's less
++  //   than the scan_worker_count, the worker should perform only scans.
+ 
+-	measurement->start_measure();
+-	while (workload->has_next_op()) {
+-		// Finish earlier if runtime expires
+-		if (measurement->finished) {
+-			break;
+-		}
+-		workload->next_op(&op);
++  measurement->start_measure();
++  auto next_op_time = measurement->start_time;
++  while (workload->has_next_op())
++  {
++    // Runtime expiry stops fetching new operations. Once next_op() reserves a
++    // trace entry, finish and count it even if the stop arrives during decoding
++    // or pacing; otherwise the next stage would silently lose that trace entry.
++    if (measurement->finished)
++    {
++      break;
++    }
++    try
++    {
++      workload->next_op(&op);
++    }
++    catch (const std::invalid_argument& e)
++    {
++      if (!workload->has_next_op() || measurement->finished)
++        break;
++      throw;
++    }
+ 
+-		if (std::chrono::steady_clock::now() < next_op_time) {
+-			std::this_thread::sleep_until(next_op_time);
+-		}
+-		start_time = std::chrono::steady_clock::now();
+-		client->do_operation(&op);
+-		finish_time = std::chrono::steady_clock::now();
+-		long latency = std::chrono::duration_cast<std::chrono::nanoseconds>(finish_time - start_time).count();
+-		measurement->record_op(op.type, (double) latency, client->id);
+-		measurement->record_progress(1);
+-		next_op_time += std::chrono::nanoseconds(next_op_interval_ns);
+-	}
+-	measurement->finish_measure();
+-	client->reset();
+-	delete[] op.key_buffer;
+-	delete[] op.value_buffer;
++    if (std::chrono::steady_clock::now() < next_op_time)
++    {
++      std::this_thread::sleep_until(next_op_time);
++    }
++    start_time = std::chrono::steady_clock::now();
++    client->do_operation(&op);
++    finish_time = std::chrono::steady_clock::now();
++    long latency = std::chrono::duration_cast<std::chrono::nanoseconds>(finish_time - start_time).count();
++    measurement->record_op(op.type, (double)latency, client->id);
++    measurement->record_progress(1);
++    next_op_time += std::chrono::nanoseconds(next_op_interval_ns);
++  }
++  measurement->finish_measure();
++  client->reset();
++  delete[] op.key_buffer;
++  delete[] op.value_buffer;
+ }
+ 
+-void monitor_thread_fn(const char *task, OpMeasurement *measurement, long runtime_seconds) {
+-	double rt_throughput[NR_OP_TYPE];
+-	double progress;
+-	long epoch = 0;
+-	std::chrono::steady_clock::time_point start_time, curr_time;
+-	start_time = std::chrono::steady_clock::now();
++void monitor_thread_fn(const char* task, OpMeasurement* measurement, long runtime_seconds, ClientFactory* factory)
++{
++  double rt_throughput[NR_OP_TYPE];
++  double progress;
++  long epoch = 0;
++  std::chrono::steady_clock::time_point start_time, curr_time;
++  start_time = measurement->start_time;
+ 
+-	for (;!measurement->finished
+-	     ;std::this_thread::sleep_for(std::chrono::seconds(1)), ++epoch) {
+-		measurement->get_rt_throughput(rt_throughput);
+-		progress = measurement->get_progress_percent();
+-		printf("%s (epoch %ld, progress %.2f%%): ", task, epoch, 100 * progress);
+-		double total_throughput = 0;
+-		for (int i = 0; i < NR_OP_TYPE; ++i) {
+-			printf("%s throughput %.2lf ops/sec, ", operation_type_name[i], rt_throughput[i]);
+-			total_throughput += rt_throughput[i];
+-		}
+-		printf("total throughput %.2lf ops/sec\n", total_throughput);
+-		curr_time = std::chrono::steady_clock::now();
+-		// std::cerr << "runtime seconds: " << runtime_seconds << std::endl;
+-		// std::cerr << "start time: " << start_time.time_since_epoch().count() << std::endl;
+-		// std::cerr << "curr time: " << curr_time.time_since_epoch().count() << std::endl;
+-		// std::cerr << "duration seconds: " << std::chrono::duration_cast<std::chrono::seconds>(curr_time - start_time).count() << std::endl;
+-		if (runtime_seconds > 0 && std::chrono::duration_cast<std::chrono::seconds>(curr_time - start_time).count() >= runtime_seconds) {
+-			std::cout << "time's up!" << std::endl;
+-			measurement->finished = true;
+-		}
+-		std::cout << std::flush;
+-	}
+-	printf("%s: calculating overall performance metrics... (might take a while)\n", task);
+-	std::cerr << std::flush;
+-	measurement->final_result_lock.lock();
++  for (; !measurement->finished; std::this_thread::sleep_for(std::chrono::seconds(10)), ++epoch)
++  {
++    measurement->get_rt_throughput(rt_throughput);
++    progress = measurement->get_progress_percent();
++    printf("%s (epoch %ld, progress %.2f%%): ", task, epoch, 100 * progress);
++    double total_throughput = 0;
++    for (int i = 0; i < NR_OP_TYPE; ++i)
++    {
++      printf("%s throughput %.2lf ops/sec, ", operation_type_name[i], rt_throughput[i]);
++      total_throughput += rt_throughput[i];
++    }
++    printf("total throughput %.2lf ops/sec\n", total_throughput);
++    curr_time = std::chrono::steady_clock::now();
++    if (epoch > 0 && epoch % 3 == 0)
++      factory->diagnostic_snapshot(task, "periodic", measurement);
++    // std::cerr << "runtime seconds: " << runtime_seconds << std::endl;
++    // std::cerr << "start time: " << start_time.time_since_epoch().count() << std::endl;
++    // std::cerr << "curr time: " << curr_time.time_since_epoch().count() << std::endl;
++    // std::cerr << "duration seconds: " << std::chrono::duration_cast<std::chrono::seconds>(curr_time - start_time).count() << std::endl;
++    if (runtime_seconds > 0 && std::chrono::duration_cast<std::chrono::seconds>(curr_time - start_time).count() >= runtime_seconds)
++    {
++      std::cout << "time's up!" << std::endl;
++      measurement->finished = true;
++    }
++    std::cout << std::flush;
++  }
++  printf("%s: calculating overall performance metrics... (might take a while)\n", task);
++  std::cerr << std::flush;
++  measurement->final_result_lock.lock();
+ 
+-	/* print throughput */
+-	printf("%s overall: ", task);
+-	double total_throughput = 0;
+-	for (int i = 0; i < NR_OP_TYPE; ++i) {
+-		printf("%s throughput %.2lf ops/sec, ", operation_type_name[i], measurement->get_throughput((OperationType) i));
+-		total_throughput += measurement->get_throughput((OperationType) i);
+-	}
+-	printf("total throughput %.2lf ops/sec\n", total_throughput);
++  /* print throughput */
++  printf("%s overall: ", task);
++  double total_throughput = 0;
++  for (int i = 0; i < NR_OP_TYPE; ++i)
++  {
++    printf("%s throughput %.2lf ops/sec, ", operation_type_name[i], measurement->get_throughput((OperationType)i));
++    total_throughput += measurement->get_throughput((OperationType)i);
++  }
++  printf("total throughput %.2lf ops/sec\n", total_throughput);
+ 
+-	/* print latency */
+-	printf("%s overall: ", task);
+-	for (int i = 0; i < NR_OP_TYPE; ++i) {
+-		printf("%s average latency %.2lf ns, ", operation_type_name[i], measurement->get_latency_average((OperationType) i));
+-		printf("%s p99 latency %.2lf ns", operation_type_name[i], measurement->get_latency_percentile((OperationType) i, 0.99f));
+-		if (i != NR_OP_TYPE - 1)
+-			printf(", ");
+-	}
+-	printf("\n");
+-	measurement->final_result_lock.unlock();
+-	std::cout << std::flush;
++  /* print latency */
++  printf("%s overall: ", task);
++  for (int i = 0; i < NR_OP_TYPE; ++i)
++  {
++    printf("%s average latency %.2lf ns, ", operation_type_name[i], measurement->get_latency_average((OperationType)i));
++    printf("%s p99 latency %.2lf ns", operation_type_name[i], measurement->get_latency_percentile((OperationType)i, 0.99f));
++    if (i != NR_OP_TYPE - 1)
++      printf(", ");
++  }
++  printf("\n");
++  measurement->final_result_lock.unlock();
++  std::cout << std::flush;
+ }
+ 
+-void run_workload_with_op_measurement(const char *task, ClientFactory *factory, Workload **workload_arr, int nr_thread, long nr_op, long runtime_seconds, long max_progress,
+-                                      long next_op_interval_ns, const char *latency_file) {
+-	/* allocate resources */
+-	Client **client_arr = new Client *[nr_thread];
+-	std::thread **thread_arr = new std::thread *[nr_thread];
+-	OpMeasurement measurement;
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		client_arr[thread_index] = factory->create_client();
+-		measurement.enable_client(client_arr[thread_index]->id);
+-	}
++void run_workload_with_op_measurement(const char* task, ClientFactory* factory, Workload** workload_arr, int nr_thread, long nr_op, long runtime_seconds, long max_progress,
++                                      long next_op_interval_ns, const char* latency_file)
++{
++  /* allocate resources */
++  if (nr_thread <= 0)
++    throw std::invalid_argument("nr_thread must be positive");
++  Client** client_arr = new Client*[nr_thread];
++  std::thread** thread_arr = new std::thread*[nr_thread];
++  OpMeasurement measurement;
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    client_arr[thread_index] = factory->create_client();
++    measurement.enable_client(client_arr[thread_index]->id);
++  }
+ 
+-	/* start running workload */
+-	measurement.set_max_progress(max_progress);
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		thread_arr[thread_index] = new std::thread(worker_thread_fn, client_arr[thread_index], workload_arr[thread_index], &measurement, next_op_interval_ns);
+-	}
+-	std::thread stat_thread(monitor_thread_fn, task, &measurement, runtime_seconds);
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		thread_arr[thread_index]->join();
+-	}
+-	measurement.finalize_measure();
+-	if (latency_file != nullptr)
+-		measurement.save_latency(latency_file);
+-	stat_thread.join();
++  /* start running workload */
++  measurement.set_max_progress(max_progress);
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    thread_arr[thread_index] = new std::thread(worker_thread_fn, client_arr[thread_index], workload_arr[thread_index], &measurement, next_op_interval_ns);
++  }
++  measurement.wait_for_clients();
++  factory->diagnostic_snapshot(task, "begin", &measurement);
++  measurement.begin_measure();
++  std::thread stat_thread(monitor_thread_fn, task, &measurement, runtime_seconds, factory);
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    thread_arr[thread_index]->join();
++  }
++  factory->diagnostic_snapshot(task, "end", &measurement);
++  measurement.finalize_measure();
++  if (latency_file != nullptr)
++    measurement.save_latency(latency_file);
++  stat_thread.join();
+ 
+-	/* cleanup */
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		factory->destroy_client(client_arr[thread_index]);
+-		delete thread_arr[thread_index];
+-	}
+-	delete[] client_arr;
+-	delete[] thread_arr;
++  /* cleanup */
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    factory->destroy_client(client_arr[thread_index]);
++    delete thread_arr[thread_index];
++  }
++  delete[] client_arr;
++  delete[] thread_arr;
+ }
+ 
+-void run_init_workload_with_op_measurement(const char *task, ClientFactory *factory, long nr_entry, long key_size, long value_size, int nr_thread) {
+-	InitWorkload **workload_arr = new InitWorkload *[nr_thread];
+-	long nr_entry_per_thread = (nr_entry + nr_thread - 1) / nr_thread;
+-	for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		long start_key = nr_entry_per_thread * thread_index;
+-		long end_key = std::min(nr_entry_per_thread * (thread_index + 1), nr_entry);
+-		workload_arr[thread_index] = new InitWorkload(end_key - start_key, start_key, key_size, value_size, thread_index);
+-	}
++void run_init_workload_with_op_measurement(const char* task, ClientFactory* factory, long nr_entry, long key_size, long value_size, int nr_thread)
++{
++  InitWorkload** workload_arr = new InitWorkload*[nr_thread];
++  long nr_entry_per_thread = (nr_entry + nr_thread - 1) / nr_thread;
++  for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    long start_key = nr_entry_per_thread * thread_index;
++    long end_key = std::min(nr_entry_per_thread * (thread_index + 1), nr_entry);
++    workload_arr[thread_index] = new InitWorkload(end_key - start_key, start_key, key_size, value_size, thread_index);
++  }
+ 
+-	run_workload_with_op_measurement(task, factory, (Workload **)workload_arr, nr_thread, nr_entry, 0, nr_entry, 0, nullptr);
++  run_workload_with_op_measurement(task, factory, (Workload**)workload_arr, nr_thread, nr_entry, 0, nr_entry, 0, nullptr);
+ 
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		delete workload_arr[thread_index];
+-	}
+-	delete[] workload_arr;
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    delete workload_arr[thread_index];
++  }
++  delete[] workload_arr;
+ }
+ 
+-void run_init_trace_workload_with_op_measurement(const char *task, ClientFactory *factory, long key_size, long value_size, std::string trace_file, std::string trace_type) {
+-	InitTraceWorkload *workload = new InitTraceWorkload(key_size, value_size, trace_file, trace_type);
+-	int64_t nr_op = workload->nr_op;
+-	int nr_thread = 1;
+-	fprintf(stderr, "nr_op: %ld\n", nr_op);
+-	run_workload_with_op_measurement(task, factory, (Workload **)&workload, nr_thread, nr_op, 0, nr_thread * nr_op, 0, nullptr);
+-	delete workload;
++void run_init_trace_workload_with_op_measurement(const char* task, ClientFactory* factory, long key_size, long value_size, std::string trace_file, std::string trace_type)
++{
++  InitTraceWorkload* workload = new InitTraceWorkload(key_size, value_size, trace_file, trace_type);
++  int64_t nr_op = workload->nr_op;
++  int nr_thread = 1;
++  fprintf(stderr, "nr_op: %ld\n", nr_op);
++  run_workload_with_op_measurement(task, factory, (Workload**)&workload, nr_thread, nr_op, 0, nr_thread * nr_op, 0, nullptr);
++  delete workload;
+ }
+ 
+-void run_uniform_workload_with_op_measurement(const char *task, ClientFactory *factory, long nr_entry, long key_size, long value_size,
++void run_uniform_workload_with_op_measurement(const char* task, ClientFactory* factory, long nr_entry, long key_size, long value_size,
+                                               long scan_length, int nr_thread, struct OpProportion op_prop, long nr_op, long runtime_seconds, long next_op_interval_ns,
+-                                              const char *latency_file) {
+-	UniformWorkload **workload_arr = new UniformWorkload *[nr_thread];
+-	for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		workload_arr[thread_index] = new UniformWorkload(key_size, value_size, scan_length, nr_entry, nr_op, op_prop, thread_index);
+-	}
++                                              const char* latency_file)
++{
++  UniformWorkload** workload_arr = new UniformWorkload*[nr_thread];
++  for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    workload_arr[thread_index] = new UniformWorkload(key_size, value_size, scan_length, nr_entry, nr_op, op_prop, thread_index);
++  }
+ 
+-	run_workload_with_op_measurement(task, factory, (Workload **)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
++  run_workload_with_op_measurement(task, factory, (Workload**)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
+ 
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		delete workload_arr[thread_index];
+-	}
+-	delete[] workload_arr;
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    delete workload_arr[thread_index];
++  }
++  delete[] workload_arr;
+ }
+ 
+-void run_zipfian_workload_with_op_measurement(const char *task, ClientFactory *factory, long nr_entry, long key_size, long value_size,
++void run_zipfian_workload_with_op_measurement(const char* task, ClientFactory* factory, long nr_entry, long key_size, long value_size,
+                                               long scan_length, int nr_thread, struct OpProportion op_prop, double zipfian_constant, long nr_op,
+-											  long runtime_seconds, long next_op_interval_ns, const char *latency_file) {
+-	//int scan_worker_count = 1;
+-	ZipfianWorkload **workload_arr = new ZipfianWorkload *[nr_thread];
+-	printf("ZipfianWorkload: start initializing zipfian variables, might take a while\n");
+-	ZipfianWorkload base_workload(key_size, value_size, scan_length, nr_entry, nr_op, op_prop, zipfian_constant, 0);
+-	base_workload.record_keys = true;
+-	for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		workload_arr[thread_index] = base_workload.clone(thread_index);
+-		// if (scan_worker_count > 0 && thread_index < scan_worker_count && op_prop.op[SCAN] > 0) {
+-		// 	workload_arr[thread_index]->do_only_scans = true;
+-		// } else {
+-		// 	workload_arr[thread_index]->do_only_scans = false;
+-		// }
+-	}
++                                              long runtime_seconds, long next_op_interval_ns, const char* latency_file)
++{
++  // int scan_worker_count = 1;
++  ZipfianWorkload** workload_arr = new ZipfianWorkload*[nr_thread];
++  printf("ZipfianWorkload: start initializing zipfian variables, might take a while\n");
++  ZipfianWorkload base_workload(key_size, value_size, scan_length, nr_entry, nr_op, op_prop, zipfian_constant, 0);
++  base_workload.record_keys = true;
++  for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    workload_arr[thread_index] = base_workload.clone(thread_index);
++    // if (scan_worker_count > 0 && thread_index < scan_worker_count && op_prop.op[SCAN] > 0) {
++    // 	workload_arr[thread_index]->do_only_scans = true;
++    // } else {
++    // 	workload_arr[thread_index]->do_only_scans = false;
++    // }
++  }
+ 
+-	run_workload_with_op_measurement(task, factory, (Workload **)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
++  run_workload_with_op_measurement(task, factory, (Workload**)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
+ 
+-	// // If record_keys is set, dump all keys into a file.
+-	// // Format as a json array of numbers.
+-	// if (base_workload.record_keys) {
+-	// 	std::ofstream key_file("workload_keys.json");
+-	// 	key_file << "[";
+-    //             for (int i = 0; i < nr_thread; i++) {
+-	// 				auto &workload = workload_arr[i];
+-    //                 for (auto it = workload->recorded_keys.begin();
+-    //                      it != workload->recorded_keys.end(); ++it) {
+-    //                     key_file << *it;
+-    //                     if (std::next(it) != workload->recorded_keys.end()) {
+-    //                         key_file << ",";
+-    //                     }
+-    //                 }
+-    //             }
+-    //             key_file << "]";
+-	// 	key_file.close();
+-	// }
++  // // If record_keys is set, dump all keys into a file.
++  // // Format as a json array of numbers.
++  // if (base_workload.record_keys) {
++  // 	std::ofstream key_file("workload_keys.json");
++  // 	key_file << "[";
++  //             for (int i = 0; i < nr_thread; i++) {
++  // 				auto &workload = workload_arr[i];
++  //                 for (auto it = workload->recorded_keys.begin();
++  //                      it != workload->recorded_keys.end(); ++it) {
++  //                     key_file << *it;
++  //                     if (std::next(it) != workload->recorded_keys.end()) {
++  //                         key_file << ",";
++  //                     }
++  //                 }
++  //             }
++  //             key_file << "]";
++  // 	key_file.close();
++  // }
+ 
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		delete workload_arr[thread_index];
+-	}
+-	delete[] workload_arr;
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    delete workload_arr[thread_index];
++  }
++  delete[] workload_arr;
+ }
+ 
+-void run_latest_workload_with_op_measurement(const char *task, ClientFactory *factory, long nr_entry, long key_size, long value_size,
++void run_latest_workload_with_op_measurement(const char* task, ClientFactory* factory, long nr_entry, long key_size, long value_size,
+                                              int nr_thread, double read_ratio, double zipfian_constant, long nr_op, long runtime_seconds,
+-											 long next_op_interval_ns, const char *latency_file) {
+-	LatestWorkload **workload_arr = new LatestWorkload *[nr_thread];
+-	printf("LatestWorkload: start initializing zipfian variables, might take a while\n");
+-	LatestWorkload base_workload(key_size, value_size, nr_entry, nr_op, read_ratio, zipfian_constant, 0);
+-	for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		workload_arr[thread_index] = base_workload.clone(thread_index);
+-	}
++                                             long next_op_interval_ns, const char* latency_file)
++{
++  LatestWorkload** workload_arr = new LatestWorkload*[nr_thread];
++  printf("LatestWorkload: start initializing zipfian variables, might take a while\n");
++  LatestWorkload base_workload(key_size, value_size, nr_entry, nr_op, read_ratio, zipfian_constant, 0);
++  for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    workload_arr[thread_index] = base_workload.clone(thread_index);
++  }
+ 
+-	run_workload_with_op_measurement(task, factory, (Workload **)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
++  run_workload_with_op_measurement(task, factory, (Workload**)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
+ 
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		delete workload_arr[thread_index];
+-	}
+-	delete[] workload_arr;
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    delete workload_arr[thread_index];
++  }
++  delete[] workload_arr;
+ }
+ 
+-TraceIterator *global_trace_iter = nullptr;
++TraceIterator* global_trace_iter = nullptr;
+ 
+-void run_trace_workload_with_op_measurement(const char *task, ClientFactory *factory, long key_size, long value_size,
+-                                            int nr_thread, std::string trace_file, std::string trace_type, long runtime_seconds,
+-											long next_op_interval_ns, const char *latency_file) {
+-	TraceWorkload **workload_arr = new TraceWorkload *[nr_thread];
+-	// Create a new TraceWorkload object shared by all threads. Use new operator
+-	// to allocate memory for the object.
+-	TraceIterator *trace_iter = nullptr;
+-	if (global_trace_iter == nullptr) {
+-		trace_iter = new TraceIterator(trace_file, trace_type);
+-		global_trace_iter = trace_iter;
+-	} else {
+-		trace_iter = global_trace_iter;
+-	}
+-	int64_t nr_op = trace_iter->nr_op();
+-	fprintf(stderr, "TraceWorkload: start loading trace files, might take a while\n");
+-	for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		workload_arr[thread_index] = new TraceWorkload(key_size, value_size, trace_file, thread_index);
+-		workload_arr[thread_index]->trace_iterator = trace_iter;
+-	}
++void run_trace_workload_with_op_measurement(const char* task, ClientFactory* factory, long key_size, long value_size,
++                                            int nr_thread, std::string trace_file, std::string trace_type, long nr_op, long runtime_seconds,
++                                            bool trace_limit_nr_op, long next_op_interval_ns, const char* latency_file)
++{
++  TraceWorkload** workload_arr = new TraceWorkload*[nr_thread];
++  // Create a new TraceWorkload object shared by all threads. Use new operator
++  // to allocate memory for the object.
++  TraceIterator* trace_iter = nullptr;
++  if (global_trace_iter == nullptr)
++  {
++    trace_iter = new TraceIterator(trace_file, trace_type);
++    global_trace_iter = trace_iter;
++  }
++  else
++  {
++    trace_iter = global_trace_iter;
++  }
++  int64_t trace_nr_op = trace_iter->nr_op();
++  int64_t stage_nr_op = (trace_limit_nr_op && nr_op > 0) ? nr_op : trace_nr_op;
++  if (stage_nr_op > trace_nr_op)
++    stage_nr_op = trace_nr_op;
++  trace_iter->set_stage_op_limit(trace_limit_nr_op ? stage_nr_op : -1);
++  if (trace_limit_nr_op)
++  {
++    fprintf(stderr, "TraceWorkload: limiting this stage to %ld ops (trace has %ld estimated ops)\n",
++            (long)stage_nr_op, (long)trace_nr_op);
++  }
++  else
++  {
++    fprintf(stderr, "TraceWorkload: nr_op limit disabled; this stage stops on runtime_seconds or trace EOF (trace has %ld estimated ops)\n",
++            (long)trace_nr_op);
++  }
++  fprintf(stderr, "TraceWorkload: start loading trace files, might take a while\n");
++  for (unsigned int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    workload_arr[thread_index] = new TraceWorkload(key_size, value_size, trace_file, thread_index);
++    workload_arr[thread_index]->trace_iterator = trace_iter;
++  }
+ 
+-	run_workload_with_op_measurement(task, factory, (Workload **)workload_arr, nr_thread, nr_op, runtime_seconds, nr_thread * nr_op, next_op_interval_ns, latency_file);
++  run_workload_with_op_measurement(task, factory, (Workload**)workload_arr, nr_thread, stage_nr_op, runtime_seconds, stage_nr_op, next_op_interval_ns, latency_file);
+ 
+-	for (int thread_index = 0; thread_index < nr_thread; ++thread_index) {
+-		delete workload_arr[thread_index];
+-	}
+-	delete[] workload_arr;
++  for (int thread_index = 0; thread_index < nr_thread; ++thread_index)
++  {
++    delete workload_arr[thread_index];
++  }
++  delete[] workload_arr;
+ }
+diff --git a/io_trace/run_io_trace.cpp b/io_trace/run_io_trace.cpp
+index e63b151aec94924e42c340090e3d359b665a79db..fcd6cf510a9a07b560537184c845a53d1d727ffa 100644
+--- a/io_trace/run_io_trace.cpp
++++ b/io_trace/run_io_trace.cpp
+@@ -50,7 +50,9 @@ int main(int argc, char *argv[]) {
+ 			                                       config.workload.nr_thread,
+ 			                                       config.workload.trace_file,
+ 			                                       "google_bench",
++			                                       nr_op,
+ 			                                       runtime_seconds,
++			                                       true,
+ 			                                       config.workload.next_op_interval_ns,
+ 			                                       nullptr);
+ 		} else {
+diff --git a/leveldb/benchmark_snapshots.cpp b/leveldb/benchmark_snapshots.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebaea544f698b422f746be0d4015d9f2b33c6d2b
+--- /dev/null
++++ b/leveldb/benchmark_snapshots.cpp
+@@ -0,0 +1,96 @@
++#include "benchmark_snapshots.h"
++#include <chrono>
++#include <cstdio>
++#include <fstream>
++#include <mutex>
++#include <sstream>
++#include <unistd.h>
++
++namespace benchmark {
++std::string JsonString(const std::string& text);
++namespace {
++struct State {
++  std::mutex mutex;
++  FILE* output = nullptr;
++  std::string cgroup;
++  bool stage_active = false;
++  uint64_t warmup_ops = 0;
++};
++// Open before workers start. Serialize periodic and end snapshots only.
++// No worker read-path counters, locks, TLS, or compaction callbacks.
++State& GetState() { static State s; return s; }
++bool enabled = false;
++uint64_t MonoNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++uint64_t WallNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::system_clock::now().time_since_epoch()).count();
++}
++void Emit(State& s, const std::string& line) {
++  if (std::fprintf(s.output, "%s\n", line.c_str()) < 0 || std::fflush(s.output) != 0)
++    std::fprintf(stderr, "Benchmark snapshots: write failed; log may be incomplete\n");
++}
++std::string ReadText(const std::string& path) {
++  std::ifstream file(path);
++  if (!file) return "null";  // Missing is not zero (e.g. baseline reclaim.stat).
++  std::ostringstream data;
++  data << file.rdbuf();
++  return JsonString(data.str());
++}
++}  // namespace
++
++std::string JsonString(const std::string& text) {
++  std::string out = "\"";
++  for (unsigned char c : text) {
++    if (c == '"' || c == '\\') { out += '\\'; out += c; }
++    else if (c < 0x20) {
++      char escape[7]; std::snprintf(escape, sizeof(escape), "\\u%04x", c); out += escape;
++    } else out += c;
++  }
++  return out + '"';
++}
++bool OpenSnapshots(const std::string& path, const std::string& cgroup_path) {
++  State& s = GetState();
++  if (enabled || s.output) return false;
++  s.output = std::fopen(path.c_str(), "wx");
++  if (!s.output) return false;
++  s.cgroup = cgroup_path;
++  enabled = true;
++  Emit(s, "{\"event\":\"schema\",\"version\":2,\"interval_seconds\":30,"
++       "\"collection\":\"completed_ops_and_cgroup_only\",\"cgroup\":" +
++       JsonString(cgroup_path) + ",\"pid\":" + std::to_string(getpid()) + "}");
++  return true;
++}
++bool SnapshotsEnabled() { return enabled; }
++void Snapshot(const char* stage, const char* boundary,
++                           const char* const* op_names, const uint64_t* counts, size_t count) {
++  if (!enabled) return;
++  State& s = GetState();
++  std::lock_guard<std::mutex> lock(s.mutex);
++  const std::string kind(boundary);
++  if (kind == "begin") s.stage_active = true;
++  if (!s.stage_active) return;
++  std::ostringstream out;
++  uint64_t total_ops = 0;
++  for (size_t i = 0; i < count; ++i) total_ops += counts[i];
++  const bool warmup = std::string(stage).find("Warm-Up") != std::string::npos;
++  if (warmup && kind == "end") s.warmup_ops = total_ops;
++  const uint64_t progress = warmup ? total_ops : s.warmup_ops + total_ops;
++  out << "{\"event\":\"snapshot\",\"stage\":" << JsonString(stage)
++      << ",\"boundary\":" << JsonString(kind) << ",\"mono_ns\":" << MonoNs()
++      << ",\"wall_ns\":" << WallNs() << ",\"cumulative_ops\":" << progress << ",\"ops\":{";
++  for (size_t i = 0; i < count; ++i)
++    out << (i ? "," : "") << JsonString(op_names[i]) << ':' << counts[i];
++  out << "},\"cgroup\":{";
++  const char* files[] = {"io.stat", "memory.stat", "memory.pressure", "cache_ext_reclaim.stat", "memory.current", "cpu.stat"};
++  for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
++    out << (i ? "," : "") << JsonString(files[i]) << ':'
++        << (s.cgroup.empty() ? "null" : ReadText(s.cgroup + '/' +
++            (i == 3 ? "memory.cache_ext_reclaim_stat" : files[i])));
++  out << "},\"snapshot_end_mono_ns\":" << MonoNs() << '}';
++  Emit(s, out.str());
++  if (kind == "end") s.stage_active = false;
++}
++}  // namespace benchmark
+diff --git a/leveldb/benchmark_snapshots.h b/leveldb/benchmark_snapshots.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..27bbd73b475e01883a4a9f4544213ef97f7d1e25
+--- /dev/null
++++ b/leveldb/benchmark_snapshots.h
+@@ -0,0 +1,12 @@
++#ifndef YCSB_BENCHMARK_SNAPSHOTS_H_
++#define YCSB_BENCHMARK_SNAPSHOTS_H_
++#include <cstddef>
++#include <cstdint>
++#include <string>
++namespace benchmark {
++bool OpenSnapshots(const std::string& path, const std::string& cgroup_path);
++bool SnapshotsEnabled();
++void Snapshot(const char* stage, const char* boundary,
++              const char* const* op_names, const uint64_t* counts, size_t count);
++}
++#endif
+diff --git a/leveldb/config/generate_db.yaml b/leveldb/config/generate_db.yaml
+index 931333b011248f9ba9c9ea9ba7aec83698a9eb61..c0852266f7c4f0020f830b954529c318af123800 100644
+--- a/leveldb/config/generate_db.yaml
++++ b/leveldb/config/generate_db.yaml
+@@ -3,7 +3,7 @@ database:
+   key_size: 16
+   value_size: 200
+   nr_entry: 536870912
+-  # nr_entry: 1000
++  # nr_entry: 100000000
+ 
+ # Workload Parameters
+ workload:
+@@ -30,7 +30,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_db"
++  data_dir: "/root/data/leveldb_db"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/mixed_get_scan.yaml b/leveldb/config/mixed_get_scan.yaml
+index 0c07cec9e665de24891a0cdeee8bd2344cb0b0d5..4f37be1b317e17a898b92c103280873b24788481 100644
+--- a/leveldb/config/mixed_get_scan.yaml
++++ b/leveldb/config/mixed_get_scan.yaml
+@@ -2,7 +2,7 @@
+ database:
+   key_size: 16
+   value_size: 200
+-  nr_entry: 536870912
++  nr_entry: 5000000
+   # nr_entry: 1000
+ 
+ # Workload Parameters
+diff --git a/leveldb/config/twitter_cluster10_bench.yaml b/leveldb/config/twitter_cluster10_bench.yaml
+index c8ea72cd58dca03d6fbc458a95d3fe663ba02323..775ad4d69edc4be64b07e0d0002ac6a5d8e14f64 100644
+--- a/leveldb/config/twitter_cluster10_bench.yaml
++++ b/leveldb/config/twitter_cluster10_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 120
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster10_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster10_init.yaml b/leveldb/config/twitter_cluster10_init.yaml
+index 4145211940082f6d619f4efc1ac977a799e90406..7dcf74ef2b745b7503de4e41a139ef3d9c32f2a4 100644
+--- a/leveldb/config/twitter_cluster10_init.yaml
++++ b/leveldb/config/twitter_cluster10_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster10_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster11_bench.yaml b/leveldb/config/twitter_cluster11_bench.yaml
+index 1f15610195ab2f7b500714de0c8b6d0764db707f..a71edfe12b342997f7c453fe01a8fdbfe8345aa9 100644
+--- a/leveldb/config/twitter_cluster11_bench.yaml
++++ b/leveldb/config/twitter_cluster11_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 120
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster11_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster11_init.yaml b/leveldb/config/twitter_cluster11_init.yaml
+index 677e8ddeabe1ea16cf2d974eb65c6134d53b40ed..63fb8d8463c020398d84f91c28aff436be9be308 100644
+--- a/leveldb/config/twitter_cluster11_init.yaml
++++ b/leveldb/config/twitter_cluster11_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster11_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster12_bench.yaml b/leveldb/config/twitter_cluster12_bench.yaml
+index c9073e3802bfccb6a894a85bc5eb12f007b7e38a..6bf743fd9b5f8104c1d2600f766dccdc70df904d 100644
+--- a/leveldb/config/twitter_cluster12_bench.yaml
++++ b/leveldb/config/twitter_cluster12_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster12_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster12_init.yaml b/leveldb/config/twitter_cluster12_init.yaml
+index 729e278109ec6f152403336ee7ad4596d4a282c8..6ea2b801f248b9f9656da8498deb2cd78baf8af8 100644
+--- a/leveldb/config/twitter_cluster12_init.yaml
++++ b/leveldb/config/twitter_cluster12_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster12_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster13_bench.yaml b/leveldb/config/twitter_cluster13_bench.yaml
+index 1acb9eff21b6aa54179ec6f1046bc02d272faf95..5e9a3c66f11e5080b08ea43d815f386d1c89be37 100644
+--- a/leveldb/config/twitter_cluster13_bench.yaml
++++ b/leveldb/config/twitter_cluster13_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster13_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster13_init.yaml b/leveldb/config/twitter_cluster13_init.yaml
+index 0f7dbe346be5ce0bcd2d467f12a98e3a98a77915..59f04897f427a4632edd9aee2fda9a18d28272b3 100644
+--- a/leveldb/config/twitter_cluster13_init.yaml
++++ b/leveldb/config/twitter_cluster13_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster13_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster14_bench.yaml b/leveldb/config/twitter_cluster14_bench.yaml
+index 753e0ffab6dfda65471bada088a0048308b9ebfc..bc0fc5ca11a22f2e1b3b9856611c53791ea18dc6 100644
+--- a/leveldb/config/twitter_cluster14_bench.yaml
++++ b/leveldb/config/twitter_cluster14_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster14_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster14_init.yaml b/leveldb/config/twitter_cluster14_init.yaml
+index a2445f83b178d615f2f901ef57f88dfd0b28ccbc..f55c2f9c8ebe1da396a36515a6a78f0cb0c0286e 100644
+--- a/leveldb/config/twitter_cluster14_init.yaml
++++ b/leveldb/config/twitter_cluster14_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster14_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster15_bench.yaml b/leveldb/config/twitter_cluster15_bench.yaml
+index ee2132207b9d18fa2272965f720a28068982d155..0fbb1af3700e6c4ba2a3bb78cbd1367454439f45 100644
+--- a/leveldb/config/twitter_cluster15_bench.yaml
++++ b/leveldb/config/twitter_cluster15_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster15_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster15_init.yaml b/leveldb/config/twitter_cluster15_init.yaml
+index 6b2841ccf6c7075329b2bf8cbf33d9429a02de65..b5d6687f8e0c12aa4c74449c7e90a7ecdd1ff3be 100644
+--- a/leveldb/config/twitter_cluster15_init.yaml
++++ b/leveldb/config/twitter_cluster15_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster15_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster16_bench.yaml b/leveldb/config/twitter_cluster16_bench.yaml
+index 8a1374bd309c77360c82b7e6e9d672eb6e9d26de..b466908a22fcc02005fa0efbcbdb9e4c13cdc8b6 100644
+--- a/leveldb/config/twitter_cluster16_bench.yaml
++++ b/leveldb/config/twitter_cluster16_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster16_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster16_init.yaml b/leveldb/config/twitter_cluster16_init.yaml
+index 67cbbefff5f150f86a5166df2e02b945decacb2f..c90b70171d7f6402b8b55586fbbd5b49559ba12a 100644
+--- a/leveldb/config/twitter_cluster16_init.yaml
++++ b/leveldb/config/twitter_cluster16_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster16_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster17_bench.yaml b/leveldb/config/twitter_cluster17_bench.yaml
+index 4dad795bb30664e33a2897020ac4d3fdd21fbd6f..52161ba266f97c8de3055afda66da909620dbc66 100644
+--- a/leveldb/config/twitter_cluster17_bench.yaml
++++ b/leveldb/config/twitter_cluster17_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 16
+-  value_size: 408
+-  nr_entry: 995136
++  key_size: 212
++  value_size: 212
++  nr_entry: 6786240
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 45
+-  runtime_seconds: 240
++  runtime_seconds: 900
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 4
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,14 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter-traces/cluster17_bench.txt
++  trace_file: /root/data/twitter/traces/cluster17_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
++  trace_limit_nr_op: false
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster17_db_temp
++  data_dir: /root/data/leveldb_twitter_cluster17_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster17_init.yaml b/leveldb/config/twitter_cluster17_init.yaml
+index 95284d78a941ab68dc2a56aa32e83a9385d27a09..c21399cbdb6d08020f44b1d4b33712d76d5b5b16 100644
+--- a/leveldb/config/twitter_cluster17_init.yaml
++++ b/leveldb/config/twitter_cluster17_init.yaml
+@@ -1,7 +1,7 @@
+ database:
+-  key_size: 16
+-  value_size: 408
+-  nr_entry: 995136
++  key_size: 212
++  value_size: 212
++  nr_entry: 6786240
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 240
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster17_init.txt
++  trace_file: /root/data/twitter/traces/cluster17_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster17_db
++  data_dir: /root/data/leveldb_twitter_cluster17_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster18_bench.yaml b/leveldb/config/twitter_cluster18_bench.yaml
+index 89877f399d9910c3c76026e7f1ca66257a92c08c..f01b80b22aecf80a3a74fdbd99aa4fe7136f2cef 100644
+--- a/leveldb/config/twitter_cluster18_bench.yaml
++++ b/leveldb/config/twitter_cluster18_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 16
+-  value_size: 35
+-  nr_entry: 1896120
++  key_size: 51
++  value_size: 37
++  nr_entry: 11460972
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 45
+-  runtime_seconds: 240
++  runtime_seconds: 900
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 4
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,14 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter-traces/cluster18_bench.txt
++  trace_file: /root/data/twitter/traces/cluster18_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
++  trace_limit_nr_op: false
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster18_db_temp
++  data_dir: /root/data/leveldb_twitter_cluster18_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster18_init.yaml b/leveldb/config/twitter_cluster18_init.yaml
+index d8c6176f151e53e9a7b5566985df3dfba0f98ad9..50291faad95ef9c2aeb2a77548a3797a399e4673 100644
+--- a/leveldb/config/twitter_cluster18_init.yaml
++++ b/leveldb/config/twitter_cluster18_init.yaml
+@@ -1,7 +1,7 @@
+ database:
+-  key_size: 16
+-  value_size: 35
+-  nr_entry: 1896120
++  key_size: 51
++  value_size: 37
++  nr_entry: 11460972
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 240
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster18_init.txt
++  trace_file: /root/data/twitter/traces/cluster18_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster18_db
++  data_dir: /root/data/leveldb_twitter_cluster18_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster19_bench.yaml b/leveldb/config/twitter_cluster19_bench.yaml
+index 71e2e15b277d272dbc15e1a96aef8d2c42188e61..3a0fb27efc2332ddf71e46b1caf8f5df25b40270 100644
+--- a/leveldb/config/twitter_cluster19_bench.yaml
++++ b/leveldb/config/twitter_cluster19_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 43
+-  value_size: 59
+-  nr_entry: 20266104
++  key_size: 54
++  value_size: 101
++  nr_entry: 328462298
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster19_bench.txt
++  trace_file: /root/data/twitter/traces/cluster19_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster19_db
++  data_dir: /root/data/leveldb_twitter_cluster19_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster19_init.yaml b/leveldb/config/twitter_cluster19_init.yaml
+index 1905e192654b52790ee3eefb94bd2d98044b6c12..901f9422c91b1753ebb7475e729e026afe460a0e 100644
+--- a/leveldb/config/twitter_cluster19_init.yaml
++++ b/leveldb/config/twitter_cluster19_init.yaml
+@@ -1,7 +1,7 @@
+ database:
+-  key_size: 43
+-  value_size: 59
+-  nr_entry: 20266104
++  key_size: 54
++  value_size: 101
++  nr_entry: 328462298
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 240
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster19_init.txt
++  trace_file: /root/data/twitter/traces/cluster19_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster19_db
++  data_dir: /root/data/leveldb_twitter_cluster19_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster1_bench.yaml b/leveldb/config/twitter_cluster1_bench.yaml
+index 6494ebcc3b3880c4a1fe7d119f561405c2092bd9..5bb05fd6aacf4464a266379e580d525a6e453bfc 100644
+--- a/leveldb/config/twitter_cluster1_bench.yaml
++++ b/leveldb/config/twitter_cluster1_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 85
+-  value_size: 148
++  key_size: 128
++  value_size: 267
+   nr_entry: 28366
+ workload:
+-  nr_warmup_op: 10000000
+-  warmup_runtime_seconds: 240
++  nr_warmup_op: 80000000
++  warmup_runtime_seconds: 45
+   runtime_seconds: 240
+-  nr_op: 10000000
+-  nr_thread: 8
++  nr_op: 80000000
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,14 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster1_bench.txt
++  trace_file: /root/data/twitter/traces/cluster1_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
++  trace_limit_nr_op: false
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster1_db
++  data_dir: /root/data/leveldb_twitter_cluster1_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster1_init.yaml b/leveldb/config/twitter_cluster1_init.yaml
+index 137f5a4126f6c0fbf418451eb397b80e2a06cf2c..67993925dfd677d4c5dd7bf32f2608d1acb6f36e 100644
+--- a/leveldb/config/twitter_cluster1_init.yaml
++++ b/leveldb/config/twitter_cluster1_init.yaml
+@@ -1,12 +1,12 @@
+ database:
+-  key_size: 85
+-  value_size: 148
++  key_size: 128
++  value_size: 267
+   nr_entry: 28366
+ workload:
+-  nr_warmup_op: 10000000
++  nr_warmup_op: 80000000
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+-  nr_op: 10000000
++  nr_op: 80000000
+   nr_thread: 8
+   next_op_interval_ns: 0
+   operation_proportion:
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster1_init.txt
++  trace_file: /root/data/twitter/traces/cluster1_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster1_db
++  data_dir: /root/data/leveldb_twitter_cluster1_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster20_bench.yaml b/leveldb/config/twitter_cluster20_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ad86047223d0f55ea8c37fa9651b9b5dcb9a452
+--- /dev/null
++++ b/leveldb/config/twitter_cluster20_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 241
++  value_size: 55
++  nr_entry: 89725636
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 3600
++  nr_op: 10000000
++  nr_thread: 4
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster20_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster20_db_temp
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster20_init.yaml b/leveldb/config/twitter_cluster20_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4df20b374788e443cce4671824b193d115a5777
+--- /dev/null
++++ b/leveldb/config/twitter_cluster20_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 241
++  value_size: 55
++  nr_entry: 89725636
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster20_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster20_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster21_bench.yaml b/leveldb/config/twitter_cluster21_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..979feee2f9a288e300d942d6852aff449188118a
+--- /dev/null
++++ b/leveldb/config/twitter_cluster21_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 82
++  value_size: 1
++  nr_entry: 1453320993
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster21_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster21_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster21_init.yaml b/leveldb/config/twitter_cluster21_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcc6ed088785c67a08c2e5c342754ce6d38e0dce
+--- /dev/null
++++ b/leveldb/config/twitter_cluster21_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 82
++  value_size: 1
++  nr_entry: 1453320993
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster21_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster21_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster22_bench.yaml b/leveldb/config/twitter_cluster22_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..b39b39bb63e3599ecfc12d4fae1d6f04ddbbf57d
+--- /dev/null
++++ b/leveldb/config/twitter_cluster22_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 114
++  value_size: 4
++  nr_entry: 403581144
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster22_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster22_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster22_init.yaml b/leveldb/config/twitter_cluster22_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..deae3e32c2e39b3865d8a6acd246dab87a42a32d
+--- /dev/null
++++ b/leveldb/config/twitter_cluster22_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 114
++  value_size: 4
++  nr_entry: 403581144
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster22_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster22_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster23_bench.yaml b/leveldb/config/twitter_cluster23_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3539809af9b31653fd494fa586bf44cfe442f28e
+--- /dev/null
++++ b/leveldb/config/twitter_cluster23_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 116
++  value_size: 224
++  nr_entry: 1423898068
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster23_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster23_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster23_init.yaml b/leveldb/config/twitter_cluster23_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..eebe7473d9afe113d88aa9cde54e05cc2f36f681
+--- /dev/null
++++ b/leveldb/config/twitter_cluster23_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 116
++  value_size: 224
++  nr_entry: 1423898068
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster23_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster23_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster24_bench.yaml b/leveldb/config/twitter_cluster24_bench.yaml
+index 0d8554eb04c6e3c36aa1a965ee56e854b355c2fb..75d775ee53f4120f7f96447a98465ca93c676427 100644
+--- a/leveldb/config/twitter_cluster24_bench.yaml
++++ b/leveldb/config/twitter_cluster24_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 33
+-  value_size: 674
+-  nr_entry: 658146
++  key_size: 54
++  value_size: 699
++  nr_entry: 12202774
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 45
+-  runtime_seconds: 240
++  runtime_seconds: 3600
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 4
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,14 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter-traces/cluster24_bench.txt
++  trace_file: /root/data/twitter/traces/cluster24_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
++  trace_limit_nr_op: false
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster24_db_temp
++  data_dir: /root/data/leveldb_twitter_cluster24_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster24_init.yaml b/leveldb/config/twitter_cluster24_init.yaml
+index 2410bae148eb42846bf1d365cd235331e4f06c57..a3fad2b9f9443bcffb5493cbb3c7332d39540a76 100644
+--- a/leveldb/config/twitter_cluster24_init.yaml
++++ b/leveldb/config/twitter_cluster24_init.yaml
+@@ -1,7 +1,7 @@
+ database:
+-  key_size: 33
+-  value_size: 674
+-  nr_entry: 658146
++  key_size: 54
++  value_size: 699
++  nr_entry: 12202774
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 240
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster24_init.txt
++  trace_file: /root/data/twitter/traces/cluster24_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster24_db
++  data_dir: /root/data/leveldb_twitter_cluster24_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster25_bench.yaml b/leveldb/config/twitter_cluster25_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..da72674e96a01d3d8ac1da0a3e6c966cd900d39c
+--- /dev/null
++++ b/leveldb/config/twitter_cluster25_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 104
++  value_size: 28
++  nr_entry: 6396440
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 900
++  nr_op: 10000000
++  nr_thread: 1
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster25_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster25_db_temp
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster25_init.yaml b/leveldb/config/twitter_cluster25_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cdb4fedbf600a9817c3642218a6d9d81004b06e
+--- /dev/null
++++ b/leveldb/config/twitter_cluster25_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 104
++  value_size: 28
++  nr_entry: 6396440
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster25_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster25_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster26_bench.yaml b/leveldb/config/twitter_cluster26_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f9257f5d0388974786f9e5e69bf056863d303c5
+--- /dev/null
++++ b/leveldb/config/twitter_cluster26_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 482
++  value_size: 1745
++  nr_entry: 12231057
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster26_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster26_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster26_init.yaml b/leveldb/config/twitter_cluster26_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a2061bc391b38a71f9ef72bf27170e35e9e4878
+--- /dev/null
++++ b/leveldb/config/twitter_cluster26_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 482
++  value_size: 1745
++  nr_entry: 12231057
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster26_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster26_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster27_bench.yaml b/leveldb/config/twitter_cluster27_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8169a192ad0ff343525630361530d1c1d93d692
+--- /dev/null
++++ b/leveldb/config/twitter_cluster27_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 204
++  value_size: 8
++  nr_entry: 704799483
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster27_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster27_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster27_init.yaml b/leveldb/config/twitter_cluster27_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c41297d74fb04225e178620413810603d6df1b9
+--- /dev/null
++++ b/leveldb/config/twitter_cluster27_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 204
++  value_size: 8
++  nr_entry: 704799483
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster27_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster27_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster28_bench.yaml b/leveldb/config/twitter_cluster28_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..eec1545a8c900f7f20b23683ab2584fc941a435e
+--- /dev/null
++++ b/leveldb/config/twitter_cluster28_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 110
++  value_size: 85
++  nr_entry: 60662097
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 3600
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster28_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster28_db_temp
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster28_init.yaml b/leveldb/config/twitter_cluster28_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..eba8c9274b56e49ec2ae90aa631cddcbc5518605
+--- /dev/null
++++ b/leveldb/config/twitter_cluster28_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 110
++  value_size: 85
++  nr_entry: 60662097
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster28_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster28_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster29_bench.yaml b/leveldb/config/twitter_cluster29_bench.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b7d9ca628fe4f093db38ca1cd91788db82e7dc8
+--- /dev/null
++++ b/leveldb/config/twitter_cluster29_bench.yaml
+@@ -0,0 +1,30 @@
++database:
++  key_size: 76
++  value_size: 799
++  nr_entry: 241612044
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
++  nr_op: 10000000
++  nr_thread: 2
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster29_bench.txt
++  trace_type: twitter_bench
++  scan_length: 100
++  trace_limit_nr_op: false
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster29_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster29_init.yaml b/leveldb/config/twitter_cluster29_init.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7e6b6cc8d13be551541ef4cca46dbe190be8c54
+--- /dev/null
++++ b/leveldb/config/twitter_cluster29_init.yaml
+@@ -0,0 +1,29 @@
++database:
++  key_size: 76
++  value_size: 799
++  nr_entry: 241612044
++workload:
++  nr_warmup_op: 10000000
++  warmup_runtime_seconds: 240
++  runtime_seconds: 240
++  nr_op: 10000000
++  nr_thread: 8
++  next_op_interval_ns: 0
++  operation_proportion:
++    read: 0.5
++    update: 0.5
++    insert: 0
++    scan: 0
++    read_modify_write: 0
++  request_distribution: trace
++  zipfian_constant: 0.99
++  trace_file: /root/data/twitter/traces/cluster29_init.txt
++  trace_type: twitter_init
++  scan_length: 100
++leveldb:
++  data_dir: /root/data/leveldb_twitter_cluster29_db
++  options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
++  cache_size: 0
++  print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster2_bench.yaml b/leveldb/config/twitter_cluster2_bench.yaml
+index dc22ff1314a1c1362dbfa6e4c78833f57085a40b..7e74660267c60d8bdbba1bfae44662bf05f81db0 100644
+--- a/leveldb/config/twitter_cluster2_bench.yaml
++++ b/leveldb/config/twitter_cluster2_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 240
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster2_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster2_init.yaml b/leveldb/config/twitter_cluster2_init.yaml
+index 309400fd76167165ba01a69ce4a0ce8214156b47..99d947072fc7a9a9ed44f3360bcff8cb913b8d61 100644
+--- a/leveldb/config/twitter_cluster2_init.yaml
++++ b/leveldb/config/twitter_cluster2_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster2_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster34_bench.yaml b/leveldb/config/twitter_cluster34_bench.yaml
+index 260d785400cecb9aa45db86e01585a4c38335d40..f7825778cfa67ebf07ddf04cf12142d3774967dd 100644
+--- a/leveldb/config/twitter_cluster34_bench.yaml
++++ b/leveldb/config/twitter_cluster34_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 33
+-  value_size: 536
++  key_size: 45
++  value_size: 322
+   nr_entry: 7377763
+ workload:
+   nr_warmup_op: 10000000
+   warmup_runtime_seconds: 45
+-  runtime_seconds: 240
++  runtime_seconds: 3600
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 4
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,14 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter-traces/cluster34_bench.txt
++  trace_file: /root/data/twitter/traces/cluster34_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
++  trace_limit_nr_op: false
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster34_db_temp
++  data_dir: /root/data/leveldb_twitter_cluster34_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster34_init.yaml b/leveldb/config/twitter_cluster34_init.yaml
+index f57a8f2841c0403556f1cfa6e2f46b1fc61c8dd2..3df3f4cc9ea058c694fa0f402566555c45374051 100644
+--- a/leveldb/config/twitter_cluster34_init.yaml
++++ b/leveldb/config/twitter_cluster34_init.yaml
+@@ -1,6 +1,6 @@
+ database:
+-  key_size: 33
+-  value_size: 536
++  key_size: 45
++  value_size: 322
+   nr_entry: 7377763
+ workload:
+   nr_warmup_op: 10000000
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster34_init.txt
++  trace_file: /root/data/twitter/traces/cluster34_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster34_db
++  data_dir: /root/data/leveldb_twitter_cluster34_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster3_bench.yaml b/leveldb/config/twitter_cluster3_bench.yaml
+index 6c54beab2121d6286c9feee1c5c9281d06b17810..6f9a316b25f23bf3ab929e0f633b2b56e7bd9655 100644
+--- a/leveldb/config/twitter_cluster3_bench.yaml
++++ b/leveldb/config/twitter_cluster3_bench.yaml
+@@ -4,10 +4,10 @@ database:
+   nr_entry: 1035646
+ workload:
+   nr_warmup_op: 10000000
+-  warmup_runtime_seconds: 30
+-  runtime_seconds: 300
++  warmup_runtime_seconds: 45
++  runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster3_bench.txt
++  trace_file: /root/data/twitter/traces/cluster3_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster3_db_temp
++  data_dir: /root/data/leveldb_twitter_cluster3_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster3_init.yaml b/leveldb/config/twitter_cluster3_init.yaml
+index 99104b77e2088da8f8996337241457423c5bf0f0..10321262f9fe3984f1d03f25a2c5844ac6046527 100644
+--- a/leveldb/config/twitter_cluster3_init.yaml
++++ b/leveldb/config/twitter_cluster3_init.yaml
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster3_init.txt
++  trace_file: /root/data/twitter/traces/cluster3_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster3_db
++  data_dir: /root/data/leveldb_twitter_cluster3_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster45_bench.yaml b/leveldb/config/twitter_cluster45_bench.yaml
+index 536d6655b698023e794e876792dcaa139edec01d..91c73f1eda5475717fbd9b1d664147f05105e0d9 100644
+--- a/leveldb/config/twitter_cluster45_bench.yaml
++++ b/leveldb/config/twitter_cluster45_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 120
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster45_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster45_init.yaml b/leveldb/config/twitter_cluster45_init.yaml
+index 8aa5e4b63e4ca14064b067e53a6daf70e66763fe..c17b8b09fc5694d28d27a3fb992fb236afb012b4 100644
+--- a/leveldb/config/twitter_cluster45_init.yaml
++++ b/leveldb/config/twitter_cluster45_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster45_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster4_bench.yaml b/leveldb/config/twitter_cluster4_bench.yaml
+index 502232611e7b21eb66723a2af6d5503927b02417..62e22f0fad6803f04e2b2fc750978de851e9d3aa 100644
+--- a/leveldb/config/twitter_cluster4_bench.yaml
++++ b/leveldb/config/twitter_cluster4_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 30
+   runtime_seconds: 300
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster4_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster4_init.yaml b/leveldb/config/twitter_cluster4_init.yaml
+index 3de69833736a2d641623e21514d8eb1608d376c4..fe57f5fe4854d5984427d5d38f70b9f60b0e7ab4 100644
+--- a/leveldb/config/twitter_cluster4_init.yaml
++++ b/leveldb/config/twitter_cluster4_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster4_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster52_bench.yaml b/leveldb/config/twitter_cluster52_bench.yaml
+index a1521382db4e514b7d54b867e4b2a0c03e31dd68..5a4bbe863255c2a62e4638d89d003ac06b435ad5 100644
+--- a/leveldb/config/twitter_cluster52_bench.yaml
++++ b/leveldb/config/twitter_cluster52_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster52_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster52_init.yaml b/leveldb/config/twitter_cluster52_init.yaml
+index 73619b107265ef6efc75eeb58c24fa636d28cae1..17001f42121625146f243993e99df0d07b34facf 100644
+--- a/leveldb/config/twitter_cluster52_init.yaml
++++ b/leveldb/config/twitter_cluster52_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster52_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster5_bench.yaml b/leveldb/config/twitter_cluster5_bench.yaml
+index 83e51f1768fed7963d304fb13202f5b6b1de9b63..5c88ffdd67eeb09938d5132655c3f3b462cf2a8a 100644
+--- a/leveldb/config/twitter_cluster5_bench.yaml
++++ b/leveldb/config/twitter_cluster5_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 30
+   runtime_seconds: 300
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster5_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster5_init.yaml b/leveldb/config/twitter_cluster5_init.yaml
+index e7967f28a85a634645bc1af36b66d2a052bee8be..74a08ec4f90d81f6db930fa27dc575ab58b9fb1e 100644
+--- a/leveldb/config/twitter_cluster5_init.yaml
++++ b/leveldb/config/twitter_cluster5_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster5_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster6_bench.yaml b/leveldb/config/twitter_cluster6_bench.yaml
+index debd518f7501d19388f96132f28b37da0eab8c28..5263a1465084c03220be559656da7f26e6118b11 100644
+--- a/leveldb/config/twitter_cluster6_bench.yaml
++++ b/leveldb/config/twitter_cluster6_bench.yaml
+@@ -1,13 +1,13 @@
+ database:
+-  key_size: 44
+-  value_size: 415
++  key_size: 64
++  value_size: 252
+   nr_entry: 731350
+ workload:
+   nr_warmup_op: 10000000
+-  warmup_runtime_seconds: 30
+-  runtime_seconds: 300
++  warmup_runtime_seconds: 45
++  runtime_seconds: 500
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -17,11 +17,14 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster6_bench.txt
++  trace_file: /root/data/twitter/traces/cluster6_bench.txt
+   trace_type: twitter_bench
+   scan_length: 100
++  trace_limit_nr_op: false
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster6_db_temp
++  data_dir: /root/data/leveldb_twitter_cluster6_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster6_init.yaml b/leveldb/config/twitter_cluster6_init.yaml
+index 0b891e973763db4ff073f47e9a6549a064205368..2dd96e8527baa39dcfd5b31de4b8750de078ffe8 100644
+--- a/leveldb/config/twitter_cluster6_init.yaml
++++ b/leveldb/config/twitter_cluster6_init.yaml
+@@ -1,6 +1,6 @@
+ database:
+-  key_size: 44
+-  value_size: 415
++  key_size: 64
++  value_size: 252
+   nr_entry: 731350
+ workload:
+   nr_warmup_op: 10000000
+@@ -17,11 +17,13 @@ workload:
+     read_modify_write: 0
+   request_distribution: trace
+   zipfian_constant: 0.99
+-  trace_file: /mydata/twitter_traces/cluster6_init.txt
++  trace_file: /root/data/twitter/traces/cluster6_init.txt
+   trace_type: twitter_init
+   scan_length: 100
+ leveldb:
+-  data_dir: /mydata/leveldb_twitter_cluster6_db
++  data_dir: /root/data/leveldb_twitter_cluster6_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster7_bench.yaml b/leveldb/config/twitter_cluster7_bench.yaml
+index 3b2f583d521b106037fbbfdec6ea404c1136afb8..f806988459ce98241441cd6781753b56ee218398 100644
+--- a/leveldb/config/twitter_cluster7_bench.yaml
++++ b/leveldb/config/twitter_cluster7_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 120
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster7_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster7_init.yaml b/leveldb/config/twitter_cluster7_init.yaml
+index 9732482b0e99ef04953086ca366f8ef384ed1a9a..29499df54cdd3a3d7b7b8c78b4e7c62bdd67faca 100644
+--- a/leveldb/config/twitter_cluster7_init.yaml
++++ b/leveldb/config/twitter_cluster7_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster7_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster8_bench.yaml b/leveldb/config/twitter_cluster8_bench.yaml
+index b4bdeef4cb4a8ed34ae414c305c306170be20738..9eda6542c9ad4c08b00e9b2b3bdbaf05c1836526 100644
+--- a/leveldb/config/twitter_cluster8_bench.yaml
++++ b/leveldb/config/twitter_cluster8_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 240
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster8_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster8_init.yaml b/leveldb/config/twitter_cluster8_init.yaml
+index f714daea07b5887d4ea22f4057edc510de81abb3..5983288c2a7d2558ad43b2d2e8340acf228df33a 100644
+--- a/leveldb/config/twitter_cluster8_init.yaml
++++ b/leveldb/config/twitter_cluster8_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster8_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster9_bench.yaml b/leveldb/config/twitter_cluster9_bench.yaml
+index 6ca0d4d7df429891916f4d56d0b277fde44f8477..0dcdfc8404352417ec0c80bf620414ca3df11dac 100644
+--- a/leveldb/config/twitter_cluster9_bench.yaml
++++ b/leveldb/config/twitter_cluster9_bench.yaml
+@@ -7,7 +7,7 @@ workload:
+   warmup_runtime_seconds: 45
+   runtime_seconds: 120
+   nr_op: 10000000
+-  nr_thread: 8
++  nr_thread: 2
+   next_op_interval_ns: 0
+   operation_proportion:
+     read: 0.5
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster9_db_temp
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/twitter_cluster9_init.yaml b/leveldb/config/twitter_cluster9_init.yaml
+index e95c1d2e3fb55a27916c4705bfc389609d1b0fb4..b133004485810013317af8f6bf872677abac5b28 100644
+--- a/leveldb/config/twitter_cluster9_init.yaml
++++ b/leveldb/config/twitter_cluster9_init.yaml
+@@ -23,5 +23,7 @@ workload:
+ leveldb:
+   data_dir: /mydata/leveldb_twitter_cluster9_db
+   options_file: /mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini
+-  cache_size: 100000000
++  cache_size: 0
+   print_stats: true
++  write_buffer_size: 67108864
++  max_file_size: 16777216
+diff --git a/leveldb/config/uniform.yaml b/leveldb/config/uniform.yaml
+index cf3f77f9882538abff298da94d76677a166f8cf5..5073d8f0506f628b48fe7e2b0bf5bede510712b7 100644
+--- a/leveldb/config/uniform.yaml
++++ b/leveldb/config/uniform.yaml
+@@ -2,7 +2,7 @@
+ database:
+   key_size: 16
+   value_size: 200
+-  nr_entry: 536870912
++  nr_entry: 5000000
+ 
+ # Workload Parameters
+ workload:
+diff --git a/leveldb/config/uniform_read_write.yaml b/leveldb/config/uniform_read_write.yaml
+index 59e8c762320e366eeb733b6f87b633592ffa06b6..e0024086ff7fb05984ade69022d9a01e59282492 100644
+--- a/leveldb/config/uniform_read_write.yaml
++++ b/leveldb/config/uniform_read_write.yaml
+@@ -2,7 +2,7 @@
+ database:
+   key_size: 16
+   value_size: 200
+-  nr_entry: 536870912
++  nr_entry: 5000000
+ 
+ # Workload Parameters
+ workload:
+diff --git a/leveldb/config/ycsb_a.yaml b/leveldb/config/ycsb_a.yaml
+index b97e8c82c3a1e3489548fc3106ee2d6752fd2ff5..ea58936e429fd05e351265a7e19e93cbd0536c54 100644
+--- a/leveldb/config/ycsb_a.yaml
++++ b/leveldb/config/ycsb_a.yaml
+@@ -3,7 +3,6 @@ database:
+   key_size: 16
+   value_size: 200
+   nr_entry: 536870912
+-  # nr_entry: 1000
+ 
+ # Workload Parameters
+ workload:
+@@ -30,7 +29,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_temp"
++  data_dir: "/root/data/leveldb_db_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/ycsb_b.yaml b/leveldb/config/ycsb_b.yaml
+index 635755162a7e0c0658a7f0d34df671c49eb7d7dc..4982d914d3c22bca670311c680ac3e9d0621a2d0 100644
+--- a/leveldb/config/ycsb_b.yaml
++++ b/leveldb/config/ycsb_b.yaml
+@@ -30,7 +30,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_temp"
++  data_dir: "/root/data/leveldb_db_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/ycsb_c.yaml b/leveldb/config/ycsb_c.yaml
+index 5396ea1a1bbdf5af26ff1c883100916d7471b58c..29ff67711553e975f0f2035ceab5a11dfd3ef203 100644
+--- a/leveldb/config/ycsb_c.yaml
++++ b/leveldb/config/ycsb_c.yaml
+@@ -30,7 +30,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_temp"
++  data_dir: "/root/data/leveldb_db_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/ycsb_c_big.yaml b/leveldb/config/ycsb_c_big.yaml
+index 2e74ca107063255aa3441d3ec1afd8112a742965..cc81f0e7c25385bf4d8fee6a4738d2e8fbbfd398 100644
+--- a/leveldb/config/ycsb_c_big.yaml
++++ b/leveldb/config/ycsb_c_big.yaml
+@@ -32,5 +32,5 @@ workload:
+ leveldb:
+   data_dir: "/mydata/leveldb_db_big_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/ycsb_d.yaml b/leveldb/config/ycsb_d.yaml
+index 8a1922a368d1d296fe1894716761654f4fe18c6f..8ad3b82db92456a17525f99c5fb6003706f10f97 100644
+--- a/leveldb/config/ycsb_d.yaml
++++ b/leveldb/config/ycsb_d.yaml
+@@ -30,7 +30,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_temp"
++  data_dir: "/root/data/leveldb_db_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/ycsb_e.yaml b/leveldb/config/ycsb_e.yaml
+index 65a3b44714ef6fbf74785a6a294ec89eccb4b6a8..74697824223b61c7451bafbf88f0518a6eab997c 100644
+--- a/leveldb/config/ycsb_e.yaml
++++ b/leveldb/config/ycsb_e.yaml
+@@ -30,7 +30,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_temp"
++  data_dir: "/root/data/leveldb_db_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/config/ycsb_f.yaml b/leveldb/config/ycsb_f.yaml
+index 6a9a9123c4e8aa3623f5d60291c651ad425092d1..cb47a4f1700b6203e3d9d7a1fe9445115fd886e5 100644
+--- a/leveldb/config/ycsb_f.yaml
++++ b/leveldb/config/ycsb_f.yaml
+@@ -30,7 +30,7 @@ workload:
+ 
+ # LevelDB Parameters
+ leveldb:
+-  data_dir: "/mydata/leveldb_temp"
++  data_dir: "/root/data/leveldb_db_temp"
+   options_file: "/mydata/My-YCSB/rocksdb/config/rocksdb_rubble_16gb_config.ini"
+-  cache_size: 100000000
++  cache_size: 1000000
+   print_stats: true
+diff --git a/leveldb/init_leveldb.cpp b/leveldb/init_leveldb.cpp
+index 9fc2f76cdb4477dbb653465235e7b8e5c16540c8..96067fe9c3da4814695a0427b0c3cd8c79342337 100644
+--- a/leveldb/init_leveldb.cpp
++++ b/leveldb/init_leveldb.cpp
+@@ -13,6 +13,8 @@ int main(int argc, char *argv[]) {
+ 
+     LevelDBFactory factory(config.leveldb.data_dir, config.leveldb.options_file,
+                            config.leveldb.cache_size,
++                           config.leveldb.write_buffer_size,
++                           config.leveldb.max_file_size,
+                            config.leveldb.print_stats,
+                            config.workload.nr_thread);
+ 
+@@ -27,4 +29,8 @@ int main(int argc, char *argv[]) {
+             config.database.key_size, config.database.value_size,
+             1); // Use 1 thread for now, as the key shuffling is buggy with many threads
+     }
++
++    std::cerr << "LevelDB init: CompactRange start" << std::endl;
++    factory.db->CompactRange(nullptr, nullptr);
++    std::cerr << "LevelDB init: CompactRange done" << std::endl;
+ }
+diff --git a/leveldb/leveldb_client.cpp b/leveldb/leveldb_client.cpp
+index 57bcc7bce97f6fffcc35ec36f2202102a1c72404..4bfeafb868895aa95b71bbe95d23e4d878856351 100644
+--- a/leveldb/leveldb_client.cpp
++++ b/leveldb/leveldb_client.cpp
+@@ -9,8 +9,9 @@
+ #include "leveldb/status.h"
+ 
+ #include "leveldb_client.h"
++#include "benchmark_snapshots.h"
++#include "measurement.h"
+ 
+-std::atomic<unsigned int> key_fails = 0;
+ 
+ LevelDBClient::LevelDBClient(LevelDBFactory *factory, int id)
+ 	: Client(id, factory) {
+@@ -51,6 +52,18 @@ repeat:
+ 	return ret;
+ }
+ 
++void LevelDBFactory::diagnostic_snapshot(const char* task, const char* boundary,
++                                         OpMeasurement* measurement) {
++  if (!benchmark::SnapshotsEnabled()) return;
++  uint64_t counts[NR_OP_TYPE];
++  const char* names[NR_OP_TYPE];
++  for (int i = 0; i < NR_OP_TYPE; ++i) {
++    counts[i] = measurement->get_op_count(static_cast<OperationType>(i));
++    names[i] = operation_type_name[i];
++  }
++  benchmark::Snapshot(task, boundary, names, counts, NR_OP_TYPE);
++}
++
+ int LevelDBClient::do_read(char *key_buffer, char **value) {
+ 	leveldb::Status status;
+ 	leveldb::Slice key(key_buffer);
+@@ -179,28 +192,39 @@ int LevelDBClient::reset() {return 0;}
+ void LevelDBClient::close() {}
+ 
+ LevelDBFactory::LevelDBFactory(std::string data_dir, std::string options_file,
+-							   long long cache_size, bool print_stats,
+-							   int nr_thread): client_id(0) {
++							   long long cache_size, long long write_buffer_size,
++							   long long max_file_size, bool print_stats,
++							   int nr_thread): db(nullptr), block_cache(nullptr), client_id(0) {
+ 	this->data_dir = data_dir;
+ 	this->print_stats = print_stats;
+ 	// this->scan_thread_pool_ = std::make_shared<ThreadPool>(nr_thread);
+ 	// If the ENABLE_BPF_SCAN_MAP environment variable exists, fill the map
+ 
+ 
+-	fprintf(stderr, "LevelDBFactory: data_dir: %s, print_stats: %d\n",
+-		data_dir.c_str(), print_stats);
++	fprintf(stderr, "LevelDBFactory: data_dir: %s, cache_size: %lld, write_buffer_size: %lld, max_file_size: %lld, compression: none, print_stats: %d\n",
++		data_dir.c_str(), cache_size, write_buffer_size, max_file_size, print_stats);
+ 
+ 	leveldb::DB* db;
+ 	leveldb::Status status;
+ 	leveldb::Options options;
+ 
+-	// options.write_buffer_size = 1024 * 1024 * 256;
++	if (write_buffer_size > 0)
++		options.write_buffer_size = static_cast<size_t>(write_buffer_size);
++	if (max_file_size > 0)
++		options.max_file_size = static_cast<size_t>(max_file_size);
+ 
+ 	options.create_if_missing = true;
++	options.compression = leveldb::kNoCompression;
++	if (cache_size >= 0) {
++		this->block_cache = leveldb::NewLRUCache(static_cast<size_t>(cache_size));
++		options.block_cache = this->block_cache;
++	}
+ 	status = leveldb::DB::Open(options, data_dir, &db);
+ 
+ 	if (!status.ok()) {
+ 		fprintf(stderr, "LevelDBFactory: failed to open db, ret: %s\n", status.ToString().c_str());
++		delete this->block_cache;
++		this->block_cache = nullptr;
+ 		throw std::invalid_argument("failed to open db");
+ 	}
+ 	this->db = db;
+@@ -208,6 +232,7 @@ LevelDBFactory::LevelDBFactory(std::string data_dir, std::string options_file,
+ 
+ LevelDBFactory::~LevelDBFactory() {
+ 	delete this->db;
++	delete this->block_cache;
+ }
+ 
+ void leveldb_print_stat(leveldb::DB *db, const char* key) {
+@@ -226,10 +251,6 @@ void LevelDBFactory::do_print_stats() {
+ 	fprintf(stdout, "=== LevelDB Stats End ===\n");
+ }
+ 
+-void LevelDBFactory::reset_stats() {
+-	// no-op
+-}
+-
+ LevelDBClient * LevelDBFactory::create_client() {
+ 	auto client = new LevelDBClient(this, this->client_id++);
+ 	// client->scan_thread_pool_ = this->scan_thread_pool_;
+diff --git a/leveldb/leveldb_client.h b/leveldb/leveldb_client.h
+index e627cd82048c27d62217728bc3bfc379db20578b..6f97627631e88a46959c1de5373111338fed3e0b 100644
+--- a/leveldb/leveldb_client.h
++++ b/leveldb/leveldb_client.h
+@@ -4,6 +4,7 @@
+ #include <memory>
+ 
+ #include "client.h"
++#include "leveldb/cache.h"
+ #include "leveldb/db.h"
+ //#include "threadpool.h"
+ 
+@@ -31,6 +32,7 @@ private:
+ 
+ struct LevelDBFactory : public ClientFactory {
+ 	leveldb::DB *db;
++	leveldb::Cache *block_cache;
+ 	std::atomic<int> client_id;
+ 	std::string data_dir;
+ 	bool print_stats;
+@@ -39,13 +41,14 @@ struct LevelDBFactory : public ClientFactory {
+ 	// std::shared_ptr<ThreadPool> scan_thread_pool_;
+ 
+ 	LevelDBFactory(std::string data_dir, std::string options_file,
+-				   long long cache_size, bool print_stats,
++				   long long cache_size, long long write_buffer_size,
++				   long long max_file_size, bool print_stats,
+ 				   int nr_thread);
+ 	~LevelDBFactory();
+ 	LevelDBClient *create_client() override;
+ 	void destroy_client(Client *client) override;
+ 	void do_print_stats();
+-	void reset_stats();
++	void diagnostic_snapshot(const char* task, const char* boundary, OpMeasurement* measurement) override;
+ };
+ 
+ #endif //YCSB_WT_CLIENT_H
+diff --git a/leveldb/leveldb_config.h b/leveldb/leveldb_config.h
+index c8dd528cd22cf566cf67a5ec951fc0d329ac1dcd..068d4cd9524e0cbcfdf4d5e6adc8b51ff3a2a98f 100644
+--- a/leveldb/leveldb_config.h
++++ b/leveldb/leveldb_config.h
+@@ -32,12 +32,15 @@ struct LevelDBConfig {
+ 		double zipfian_constant;
+ 		string trace_file;
+ 		string trace_type;
++		bool trace_limit_nr_op;
+ 		long scan_length;
+ 	} workload;
+ 	struct {
+ 		string data_dir;
+ 		string options_file;
+ 		long long cache_size;
++		long long write_buffer_size;
++		long long max_file_size;
+ 		bool print_stats;
+ 	} leveldb;
+ 
+@@ -73,6 +76,9 @@ LevelDBConfig LevelDBConfig::parse_yaml(YAML::Node &root) {
+ 	config.workload.trace_type = "";
+ 	if (workload["trace_type"])
+ 		config.workload.trace_type = workload["trace_type"].as<string>();
++	config.workload.trace_limit_nr_op = false;
++	if (workload["trace_limit_nr_op"])
++		config.workload.trace_limit_nr_op = workload["trace_limit_nr_op"].as<bool>();
+ 	config.workload.scan_length = workload["scan_length"].as<long>();
+ 
+ 	YAML::Node leveldb = root["leveldb"];
+@@ -82,6 +88,12 @@ LevelDBConfig LevelDBConfig::parse_yaml(YAML::Node &root) {
+ 	if (leveldb["options_file"])
+ 		config.leveldb.options_file = leveldb["options_file"].as<string>();
+ 	config.leveldb.cache_size = leveldb["cache_size"].as<long long>();
++	config.leveldb.write_buffer_size = 0;
++	if (leveldb["write_buffer_size"])
++		config.leveldb.write_buffer_size = leveldb["write_buffer_size"].as<long long>();
++	config.leveldb.max_file_size = 0;
++	if (leveldb["max_file_size"])
++		config.leveldb.max_file_size = leveldb["max_file_size"].as<long long>();
+ 	config.leveldb.print_stats = leveldb["print_stats"].as<bool>();
+ 
+ 	return config;
+diff --git a/leveldb/run_leveldb.cpp b/leveldb/run_leveldb.cpp
+index 9d4997acc7281ab136cd72ce7f33b9ea25ef79f2..537b003f87196336d6b69a856e44121d5390e942 100644
+--- a/leveldb/run_leveldb.cpp
++++ b/leveldb/run_leveldb.cpp
+@@ -3,17 +3,32 @@
+ #include "worker.h"
+ #include "leveldb_client.h"
+ #include "leveldb_config.h"
++#include "benchmark_snapshots.h"
++#include <cstring>
++#include <cstdlib>
++#include <cerrno>
+ 
+ int main(int argc, char *argv[]) {
+-	if (argc != 2) {
+-		printf("Usage: %s <config file>\n", argv[0]);
++	if (argc == 2 && std::strcmp(argv[1], "--diagnostics-version") == 0) {
++		std::cout << "benchmark-snapshots-v1\n";
++		return 0;
++	}
++	if (argc != 2 && !(argc == 6 && std::strcmp(argv[2], "--io-log") == 0 &&
++	                                  std::strcmp(argv[4], "--io-cgroup") == 0)) {
++		printf("Usage: %s <config file> [--io-log <new.jsonl> --io-cgroup <cgroup path>]\n", argv[0]);
+ 		return -EINVAL;
+ 	}
++	if (argc >= 6 && !benchmark::OpenSnapshots(argv[3], argv[5])) {
++		perror("cannot create benchmark snapshot log (must not already exist)");
++		return 1;
++	}
+ 	YAML::Node file = YAML::LoadFile(argv[1]);
+ 	LevelDBConfig config = LevelDBConfig::parse_yaml(file);
+ 
+     LevelDBFactory factory(config.leveldb.data_dir, config.leveldb.options_file,
+                            config.leveldb.cache_size,
++                           config.leveldb.write_buffer_size,
++                           config.leveldb.max_file_size,
+                            config.leveldb.print_stats,
+ 						   config.workload.nr_thread);
+ 	sleep(5);
+@@ -84,16 +99,15 @@ int main(int argc, char *argv[]) {
+ 			                                       config.workload.nr_thread,
+ 			                                       config.workload.trace_file,
+ 			                                       config.workload.trace_type,
++												   nr_op,
+ 												   runtime_seconds,
++												   config.workload.trace_limit_nr_op,
+ 			                                       config.workload.next_op_interval_ns,
+ 			                                       nullptr);
+ 		}
+ 		else {
+ 			throw std::invalid_argument("unrecognized workload");
+ 		}
+-		if (config.leveldb.print_stats && i == 0) {
+-			factory.reset_stats();
+-		}
+ 	}
+ 	if (config.leveldb.print_stats) {
+ 		factory.do_print_stats();

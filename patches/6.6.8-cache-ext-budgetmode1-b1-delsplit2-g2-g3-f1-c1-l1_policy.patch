@@ -1,0 +1,88 @@
+--- a/policies/cache_ext_lib.bpf.h
++++ b/policies/cache_ext_lib.bpf.h
+@@ -187,6 +187,20 @@
+ u64 bpf_cache_ext_folio_add_metadata(struct folio* folio, u32 idx, u64 val) __ksym;
+ int bpf_cache_ext_node_set_metadata(struct cache_ext_list_node* node, void* data, u32 data__sz) __ksym;
+ u64 bpf_cache_ext_node_add_metadata(struct cache_ext_list_node* node, u32 idx, u64 val) __ksym;
++/* cache_ext L1 accessors, both backends (kernel -l1 and later). 0 on success;
++ * -ENOENT when this attach (generation) has not admitted the folio, which is
++ * what folio_to_ready_node returning NULL means. Values are signed 24-bit and
++ * saturate. meta_add saturates at min(cap, 2^23 - 1) in one atomic step.
++ * Initialize *val before meta_get: the verifier reads the stack slot.
++ */
++int bpf_cache_ext_folio_meta_get(struct folio* folio, u32 idx, u64 generation,
++                                 s64* val) __ksym;
++int bpf_cache_ext_folio_meta_add(struct folio* folio, u32 idx, s64 delta, s64 cap,
++                                 u64 generation) __ksym;
++int bpf_cache_ext_folio_meta_set(struct folio* folio, u32 idx, s64 value,
++                                 u64 generation) __ksym;
++/* 1 if admission can be attempted (replaces a folio_to_node() pre-check). */
++int bpf_cache_ext_folio_can_admit(struct folio* folio) __ksym;
+ int bpf_cache_ext_map_update(struct bpf_map* map,
+                              void* key, u32 key__sz, void* value, u32 value__sz) __ksym;
+ int bpf_cache_ext_map_delete(struct bpf_map* map, void* key, u32 key__sz) __ksym;
+--- a/policies/cache_ext_s3fifo.bpf.c
++++ b/policies/cache_ext_s3fifo.bpf.c
+@@ -520,9 +520,10 @@
+ 
+ void BPF_STRUCT_OPS(s3fifo_folio_accessed, struct folio* folio)
+ {
+-  struct cache_ext_list_node* node =
+-      bpf_cache_ext_folio_to_ready_node(folio, policy_generation);
+-  if (!node)
++  /* L1 port: frequency +1 capped at 3 in one atomic step, on either backend.
++   * Fails exactly where folio_to_ready_node returned NULL.
++   */
++  if (bpf_cache_ext_folio_meta_add(folio, 0, 1, 3, policy_generation))
+   {
+     /* Keep the historical watched-failure population; no query on ready hits.
+      * This is diagnostic filtering, not dynamic ownership invalidation.
+@@ -532,10 +533,6 @@
+     __sync_fetch_and_add(&diag_accessed_node_missing, 1);
+     return;
+   }
+-
+-  // Cap frequency at 3
+-  if (__sync_add_and_fetch(&node->metadata[0], 1) > 3)
+-    node->metadata[0] = 3;
+ }
+ 
+ void BPF_STRUCT_OPS(s3fifo_folios_evicted, struct cache_ext_evicted_ctx* ectx)
+@@ -549,10 +546,12 @@
+     /* filemap also reports removals of pages never admitted by this instance.
+      * Validate ownership before touching ghost history or its LRU locks.
+      * The removal hook runs before valid_folios_del invalidates the node.
++     * L1 port: the in-main flag is read through the accessor, which fails
++     * exactly where folio_to_ready_node returned NULL.
+      */
+-    struct cache_ext_list_node* node =
+-        bpf_cache_ext_folio_to_ready_node(folio, policy_generation);
+-    if (!node)
++    s64 in_main_flag = 0;
++
++    if (bpf_cache_ext_folio_meta_get(folio, 1, policy_generation, &in_main_flag))
+       continue;
+ 
+     /* Preserve the existing ghost rule for BOTH small and main removals.
+@@ -591,7 +590,7 @@
+     }
+ 
+ #endif
+-    bool in_main = (bool)node->metadata[1];
++    bool in_main = in_main_flag != 0;
+     /* Only this attachment's fully initialized nodes debit its counters. */
+     if (in_main)
+     {
+@@ -624,9 +623,10 @@
+   /* Do not consume ghost history for a folio that cannot be admitted because
+    * it has no usable node. The filemap caller holds the folio locked through
+    * initialization. Later admission failures retain their existing handling.
++   * L1 port: can_admit is folio_to_node's check on the node backend, and on
++   * the lruvec backend "inside folio_added, no node-backend pointer".
+    */
+-  struct cache_ext_list_node* node = bpf_cache_ext_folio_to_node(folio);
+-  if (!node)
++  if (bpf_cache_ext_folio_can_admit(folio) <= 0)
+   {
+     __sync_fetch_and_add(&diag_pre_add_node_missing, 1);
+     return;

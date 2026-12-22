@@ -56,7 +56,7 @@ static void print_accounting_stats(struct cache_ext_s3fifo_bpf *skel,
 	unsigned long long other = SNAP(diag_add_fail_other);
 	/* Derived only in userspace: no second atomic increment per failure. */
 	unsigned long long add_fail_total = list_missing + node_invalid + already_linked + other;
-	printf("[S3FIFO accounting] revision=6 phase=%s mono_ns=%llu unix_ns=%llu marker_mask=%u "
+	printf("[S3FIFO accounting] revision=12 mode=B phase=%s mono_ns=%llu unix_ns=%llu generation=%llu "
 	       "small=%lld main=%lld "
 	       "add_fail_total=%llu pre_add_node_missing=%llu accessed_node_missing=%llu "
 	       "add_fail_list_missing=%llu add_fail_node_invalid=%llu "
@@ -64,7 +64,7 @@ static void print_accounting_stats(struct cache_ext_s3fifo_bpf *skel,
 	       "small_negative_updates=%llu main_negative_updates=%llu\n",
 	       phase, (unsigned long long)mono.tv_sec * 1000000000ULL + mono.tv_nsec,
 	       (unsigned long long)real.tv_sec * 1000000000ULL + real.tv_nsec,
-	       SNAP(admission_tracking_mask),
+	       (unsigned long long)SNAP(policy_generation),
 	       (long long)SNAP(small_list_size), (long long)SNAP(main_list_size),
 	       add_fail_total,
 	       (unsigned long long)SNAP(diag_pre_add_node_missing),
@@ -188,13 +188,25 @@ int main(int argc, char **argv) {
 		perror("Failed to open BPF skeleton");
 		goto cleanup;
 	}
+	/* Fail before load/attach instead of labelling an old G object as B. */
+	if (skel->rodata->generation_mode_b != 1) {
+		fprintf(stderr, "Expected B-only S3FIFO; rebuild BPF object and skeleton\n");
+		goto cleanup;
+	}
 
 	fprintf(stderr, "Cgroup size: %lu bytes\n", args.cgroup_size);
-	fprintf(stderr, "S3FIFO ghost_map max_entries: %lu\n", s3fifo_ghost_map_entries);
+	fprintf(stderr, "S3FIFO ghost_key=%s\n",
+	        skel->rodata->ghost_folio_key ? "folio_g3" : "scalar");
+	fprintf(stderr, "S3FIFO ghost_backend=%s capacity=%lu (effective records)\n",
+	        skel->rodata->ghost_fifo_backend ? "kernel_fifo" : "bpf_lru_hash",
+	        s3fifo_ghost_map_entries);
+	skel->rodata->ghost_capacity = s3fifo_ghost_map_entries;
 
-	// Resize ghost_map. Keep this aligned with dispatcher S3FIFO so direct
-	// and dispatcher runs use the same ghost-history capacity.
-	if (bpf_map__set_max_entries(skel->maps.ghost_map, s3fifo_ghost_map_entries)) {
+	// FIFO must not allocate an unused 4M-entry LRU map. The LRU control keeps
+	// the old capacity; dispatcher remains unchanged and uses LRU_HASH.
+	if (skel->rodata->ghost_fifo_backend ?
+	    bpf_map__set_autocreate(skel->maps.ghost_map, false) :
+	    bpf_map__set_max_entries(skel->maps.ghost_map, s3fifo_ghost_map_entries)) {
 		perror("Failed to resize ghost_map");
 		ret = 1;
 		goto cleanup;

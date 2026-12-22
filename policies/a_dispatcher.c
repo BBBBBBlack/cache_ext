@@ -245,6 +245,7 @@ struct dispatcher_server
 
 void handle_loader_command(struct a_dispatcher_bpf* skel, struct ipc_msg* msg)
 {
+  // 收到开始迁移通知
   if (msg->cmd == CMD_MIGRATION_BEGIN)
   {
     __atomic_store_n(&skel->bss->enable_secondary_slot, 1, __ATOMIC_RELEASE);
@@ -320,6 +321,7 @@ static int build_server(int cgroup_fd, struct a_dispatcher_bpf* skel,
   memset(server, 0, sizeof(*server));
   server->ring_epoll_fd = -1;
 
+  // 从 BPF skeleton中获取 ring buffer map (skel->obj 代表整个已解析的 BPF 对象文件)
   struct bpf_map* complete_events_map =
       bpf_object__find_map_by_name(skel->obj, "migration_complete_events");
   if (!complete_events_map)
@@ -333,9 +335,17 @@ static int build_server(int cgroup_fd, struct a_dispatcher_bpf* skel,
   server->ring_ctx.notified = false;
   server->ring_ctx.last_progress_p = 0;
 
-  // ring buffer
-  server->complete_rb = ring_buffer__new(bpf_map__fd(complete_events_map),
-                                         handle_bpf_dispatcher_command, &server->ring_ctx, NULL);
+  /*
+  ring buffer
+  mmap：通过 map fd 把内核里那块环形内存（以及消费者位置页）映射进 dispatcher.c 进程地址空间 —— 之后读消息是零拷贝的；
+  注册 epoll 通知：内部会 epoll_create 并向内核注册这个 map 的可读事件，所以后面 ring_buffer__epoll_fd() 能拿到一个 fd 挂进主循环；
+  保存回调和 ctx，组装出一个 struct ring_buffer（用户态管理结构），赋给 server->complete_rb。
+  */
+  server->complete_rb = ring_buffer__new(
+      bpf_map__fd(complete_events_map), // dispatcher.bpf.c 中的 ring buffer map 的 fd
+      handle_bpf_dispatcher_command,    // 回调函数: 根据 ring buffer 中的事件数据，做相应处理
+      &server->ring_ctx,                // 上下文数据传递给回调函数
+      NULL);
   if (!server->complete_rb)
   {
     fprintf(stderr, "Failed to create ring buffer for COMPLETE events\n");

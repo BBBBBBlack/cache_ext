@@ -1,0 +1,145 @@
+--- a/policies/Makefile
++++ b/policies/Makefile
+@@ -50,6 +50,12 @@
+ endif
+ cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_SHADOW_AUDIT=$(S3FIFO_SHADOW_AUDIT) \
+ 	-DS3FIFO_GHOST_WINDOW=$(S3FIFO_GHOST_WINDOW)ULL
++# L1 shortfall (l1s1): init sets the forced-walk list order, small first.
++S3FIFO_FORCED_ORDER ?= 1
++ifeq ($(filter 0 1,$(S3FIFO_FORCED_ORDER)),)
++$(error S3FIFO_FORCED_ORDER must be 0 or 1)
++endif
++cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_FORCED_ORDER=$(S3FIFO_FORCED_ORDER)
+ # Select legacy scalar keys for a same-kernel G3 control without a hot branch.
+ S3FIFO_GHOST_KEY ?= folio
+ ifeq ($(S3FIFO_GHOST_KEY),folio)
+--- a/policies/cache_ext_l1_torture.bpf.c
++++ b/policies/cache_ext_l1_torture.bpf.c
+@@ -11,6 +11,10 @@
+  *                     returns 0 and attach must fail cleanly; with 7 repeated
+  *                     attach/detach cycles must never run out of ids
+  *
++ * In every mode (l1s1) it also probes bpf_cache_ext_list_set_forced_order:
++ * twice from init (expect 0, then -EALREADY) and once from the first
++ * evict_folios call (expect -EPERM). The order names the first list only.
++ *
+  * Test-only. Not an experiment policy.
+  */
+ #include "vmlinux.h"
+@@ -44,6 +48,10 @@
+ u64 t_requested;
+ u64 t_returned;
+ u64 t_iter_errors;
++/* set_forced_order return codes; 1 = not called. */
++s64 t_order_init = 1;
++s64 t_order_again = 1;
++s64 t_order_late = 1;
+ 
+ static inline bool is_folio_relevant(struct folio* folio)
+ {
+@@ -77,6 +85,12 @@
+     if (i == 0)
+       main_list = list;
+   }
++  {
++    u64 order[1] = { main_list };
++
++    t_order_init = bpf_cache_ext_list_set_forced_order(memcg, order, sizeof(order));
++    t_order_again = bpf_cache_ext_list_set_forced_order(memcg, order, sizeof(order));
++  }
+   return 0;
+ }
+ 
+@@ -102,6 +116,12 @@
+ 
+   t_evict_calls++;
+   t_requested += eviction_ctx->request_nr_folios_to_evict;
++  if (t_order_late == 1)
++  {
++    u64 order[1] = { main_list };
++
++    t_order_late = bpf_cache_ext_list_set_forced_order(memcg, order, sizeof(order));
++  }
+   if (torture_mode == L1T_MODE_NEVER)
+     return;
+   /* Partial: lower the request the walk stops at (eviction_ctx is writable). */
+--- a/policies/cache_ext_l1_torture.c
++++ b/policies/cache_ext_l1_torture.c
+@@ -21,6 +21,7 @@
+ #include "dir_watcher.h"
+ 
+ typedef uint64_t u64;
++typedef int64_t s64; /* l1s1: the skeleton declares the order probes as s64 */
+ 
+ #include "cache_ext_l1_torture.skel.h"
+ 
+@@ -112,6 +113,12 @@
+ 	       (unsigned long long)skel->bss->t_requested,
+ 	       (unsigned long long)skel->bss->t_returned,
+ 	       (unsigned long long)skel->bss->t_iter_errors);
++	/* l1s1: set_forced_order probes (expect 0, -114 EALREADY, -1 EPERM). */
++	if (skel->data)
++		printf("[L1 torture] %s order_init=%lld order_again=%lld order_late=%lld\n",
++		       when, (long long)skel->data->t_order_init,
++		       (long long)skel->data->t_order_again,
++		       (long long)skel->data->t_order_late);
+ 	fflush(stdout);
+ }
+ 
+--- a/policies/cache_ext_lib.bpf.h
++++ b/policies/cache_ext_lib.bpf.h
+@@ -134,6 +134,12 @@
+ int bpf_cache_ext_list_admit_tail(u64 list, struct folio* folio, u64 generation,
+                                 u64 metadata0, u64 metadata1) __ksym;
+ u64 bpf_cache_ext_policy_generation(struct mem_cgroup* memcg) __ksym;
++/* cache_ext L1 (l1s1): list order of the capped forced walk, lists[0] first.
++ * Only from init, once per attach: 0, -EPERM outside init, -EALREADY after
++ * the first call, -EINVAL/-ENOENT for a bad array or handle.
++ */
++int bpf_cache_ext_list_set_forced_order(struct mem_cgroup* memcg, const u64* lists,
++                                        u32 lists__sz) __ksym;
+ /* Optional per-attachment exact-key FIFO history. init is sleepable.
+  * record: 0 on success; consume: 1 hit, 0 miss, negative error.
+  */
+--- a/policies/cache_ext_s3fifo.bpf.c
++++ b/policies/cache_ext_s3fifo.bpf.c
+@@ -66,6 +66,18 @@
+ #endif
+ const volatile __u64 ghost_window = S3FIFO_GHOST_WINDOW;
+ 
++/* L1 shortfall (l1s1, scripts/L1_SHORTFALL_PROPOSAL.en.md §3.2): init sets
++ * the list order of the kernel's capped forced walk to small, then main.
++ * 0 builds without the call (id order: main first).
++ */
++#ifndef S3FIFO_FORCED_ORDER
++#define S3FIFO_FORCED_ORDER 1
++#endif
++#if S3FIFO_FORCED_ORDER != 0 && S3FIFO_FORCED_ORDER != 1
++#error "S3FIFO_FORCED_ORDER must be 0 or 1"
++#endif
++const volatile __u32 forced_order = S3FIFO_FORCED_ORDER;
++
+ #define ENOENT 2 /* include/uapi/asm-generic/errno-base.h */
+ #define EEXIST 17
+ #define ESTALE 116 /* include/uapi/asm-generic/errno.h */
+@@ -308,6 +320,20 @@
+   }
+   bpf_printk("cache_ext: Created small_list: %llu\n", small_list);
+ 
++#if S3FIFO_FORCED_ORDER
++  {
++    /* Only from init, once per attach; a failure fails the attach. */
++    u64 order[2] = { small_list, main_list };
++    int order_ret = bpf_cache_ext_list_set_forced_order(memcg, order, sizeof(order));
++
++    if (order_ret)
++    {
++      bpf_printk("cache_ext: init: set_forced_order failed: %d\n", order_ret);
++      return order_ret;
++    }
++  }
++#endif
++
+   if (memcg)
+     cache_size_pages = memcg->memory.max;
+ 

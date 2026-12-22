@@ -1,0 +1,313 @@
+diff --git a/include/linux/cache_ext.h b/include/linux/cache_ext.h
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -130,6 +130,13 @@
+  * Set under registry->lock and retained until this node is freed.
+  */
+ #define CACHE_EXT_NODE_EVER_ADMITTED BIT(4)
++/* Migration owns the binding; ordinary pins and list callbacks must wait. */
++#define CACHE_EXT_NODE_MIGRATING BIT(5)
++
++static inline bool cache_ext_list_node_migrating(struct cache_ext_list_node* node)
++{
++  return atomic_read(&node->state) & CACHE_EXT_NODE_MIGRATING;
++}
+ 
+ static inline bool cache_ext_list_node_removed(struct cache_ext_list_node* node)
+ {
+@@ -244,6 +251,21 @@
+ bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node);
+ void cache_ext_list_node_unpin(struct cache_ext_list_node* node);
+ 
++/* Stack-only transaction. The reservation pins the NODE, not the source
++ * folio: an extra folio reference would make native migration fail its
++ * expected-refcount check. Do not release it with node_unpin().
++ */
++struct cache_ext_migration {
++  struct cache_ext_list_node *node;
++  struct cache_ext_ds_registry *registry;
++};
++int cache_ext_migration_begin(struct folio *src, struct folio *dst,
++                             struct cache_ext_migration *migration);
++bool cache_ext_migration_mapping_ready(struct folio *src);
++void cache_ext_migration_end(struct folio *src, struct folio *dst,
++                            struct cache_ext_migration *migration,
++                            bool success);
++
+ /*
+  * cache_ext data structure registry.
+  */
+diff --git a/mm/cache_ext_ds.c b/mm/cache_ext_ds.c
+--- a/mm/cache_ext_ds.c
++++ b/mm/cache_ext_ds.c
+@@ -80,8 +80,12 @@
+ 
+ bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node)
+ {
++  /* Caller holds registry->lock (read or write), excluding migration_begin.
++   * A successful pin keeps node->folio immutable until its matching unpin.
++   */
+   if (!node || cache_ext_list_node_removed(node) ||
+-      cache_ext_list_node_freed(node) || !node->folio)
++      cache_ext_list_node_freed(node) ||
++      cache_ext_list_node_migrating(node) || !node->folio)
+     return false;
+ 
+   if (!folio_try_get(node->folio))
+@@ -105,6 +109,147 @@
+     kfree_rcu(node, rcu);
+ }
+ 
++/* Exported native migration helpers also have callers outside
++ * move_to_new_folio (e.g. device migration). Reject a tracked source unless
++ * the caller has entered the binding transaction, rather than silently
++ * migrating its mapping and leaving a stale node. src is locked by caller.
++ */
++bool cache_ext_migration_mapping_ready(struct folio *src)
++{
++  struct cache_ext_list_node *node;
++  bool ready;
++
++  rcu_read_lock();
++  node = READ_ONCE(src->cache_ext_node);
++  ready = !node || (READ_ONCE(node->folio) == src &&
++                   cache_ext_list_node_migrating(node) &&
++                   !cache_ext_list_node_removed(node) &&
++                   !cache_ext_list_node_freed(node));
++  rcu_read_unlock();
++  return ready;
++}
++
++/* Called with src and dst locked, BEFORE the filesystem migration callback.
++ * Never hold registry->lock across that callback: copying, filesystem work
++ * and fallback writeout may sleep or take locks in the opposite order.
++ */
++int cache_ext_migration_begin(struct folio *src, struct folio *dst,
++                             struct cache_ext_migration *migration)
++{
++  struct cache_ext_list_node *node;
++  struct cache_ext_ds_registry *registry;
++  unsigned long flags;
++  int ret = 0;
++
++  migration->node = NULL;
++  migration->registry = NULL;
++  /* Do not overwrite a destination binding, even on an untracked source. */
++  if (READ_ONCE(dst->cache_ext_node))
++    return -EAGAIN;
++
++  rcu_read_lock();
++  node = READ_ONCE(src->cache_ext_node);
++  if (!node)
++    goto out_rcu;
++
++  /* Registries are per NUMA node today; policy list ownership cannot be
++   * silently moved to a different registry. Support that separately.
++   */
++  if (!folio_memcg(src) || folio_nid(src) != folio_nid(dst) ||
++      folio_is_zone_device(src) || folio_is_zone_device(dst) ||
++      folio_nr_pages(src) != folio_nr_pages(dst))
++  {
++    ret = -EAGAIN;
++    goto out_rcu;
++  }
++
++  registry = cache_ext_ds_registry_from_folio(src);
++  /* List helpers currently resolve the policy registry through nodeinfo[0].
++   * Do not pretend a different per-node registry lock protects those lists.
++   */
++  if (registry != cache_ext_ds_registry_from_memcg(folio_memcg(src)))
++  {
++    ret = -EAGAIN;
++    goto out_rcu;
++  }
++  write_lock_irqsave(&registry->lock, flags);
++  /* Detach may have cleared the entry before we acquired the lock. */
++  if (READ_ONCE(src->cache_ext_node) != node)
++  {
++    ret = READ_ONCE(src->cache_ext_node) ? -EAGAIN : 0;
++    goto out_unlock;
++  }
++  if (READ_ONCE(node->folio) != src ||
++      cache_ext_list_node_removed(node) || cache_ext_list_node_freed(node) ||
++      cache_ext_list_node_migrating(node) || atomic_read(&node->pin_count))
++  {
++    ret = -EAGAIN;
++    goto out_unlock;
++  }
++
++  /* A legacy policy handoff can pop an admitted node and carry a raw folio
++   * handle before pushing it back. Do not rebind that unlinked node. This
++   * does not turn the legacy raw-handle API into a lifetime-owning API.
++   */
++  if ((atomic_read(&node->state) & CACHE_EXT_NODE_EVER_ADMITTED) &&
++      list_empty(&node->node))
++  {
++    ret = -EAGAIN;
++    goto out_unlock;
++  }
++
++  atomic_or(CACHE_EXT_NODE_MIGRATING, &node->state);
++  /* Node-only reservation against deletion/detach while locks are dropped.
++   * Ordinary pins are now blocked; no source folio reference is acquired.
++   */
++  atomic_inc(&node->pin_count);
++  migration->node = node;
++  migration->registry = registry;
++out_unlock:
++  write_unlock_irqrestore(&registry->lock, flags);
++out_rcu:
++  rcu_read_unlock();
++  return ret;
++}
++
++void cache_ext_migration_end(struct folio *src, struct folio *dst,
++                            struct cache_ext_migration *migration,
++                            bool success)
++{
++  struct cache_ext_list_node *node = migration->node;
++  struct cache_ext_ds_registry *registry = migration->registry;
++  unsigned long flags;
++
++  if (!node)
++    return;
++
++  write_lock_irqsave(&registry->lock, flags);
++  /* Removal/detach wins: never republish a retired policy's node. The
++   * reservation keeps the object alive even if it has been unlinked.
++   */
++  if (success && !cache_ext_list_node_removed(node) &&
++      !cache_ext_list_node_freed(node))
++  {
++    WRITE_ONCE(src->cache_ext_node, NULL);
++    WRITE_ONCE(node->folio, dst);
++    smp_store_release(&dst->cache_ext_node, node);
++    /* Same registry, node, queue position, metadata and ready_generation.
++     * No folio_added/folios_evicted hook: migration is NOT an eviction.
++     */
++  }
++  atomic_andnot(CACHE_EXT_NODE_MIGRATING, &node->state);
++  /* Unlike ordinary unpin, this must NOT put either folio. Native migration
++   * owns their references. Release under the lock to serialize with teardown.
++   */
++  if (atomic_dec_and_test(&node->pin_count) &&
++      cache_ext_list_node_removed(node) &&
++      cache_ext_list_node_try_mark_freed(node))
++    kfree_rcu(node, rcu);
++  write_unlock_irqrestore(&registry->lock, flags);
++  migration->node = NULL;
++  migration->registry = NULL;
++}
++
+ static inline struct cache_ext_list_node*
+ cache_ext_folio_to_node_fast(struct folio* folio)
+ {
+@@ -369,6 +514,12 @@
+   else
+     node = list_first_entry(&list->head, struct cache_ext_list_node, node);
+ 
++  if (cache_ext_list_node_migrating(node))
++  {
++    write_unlock_irqrestore(&list->registry->lock, flags);
++    return NULL;
++  }
++
+   list_del_init(&node->node);
+   folio = node->folio;
+   write_unlock_irqrestore(&list->registry->lock, flags);
+@@ -424,6 +575,12 @@
+       break;
+     }
+ 
++    if (cache_ext_list_node_migrating(node))
++    {
++      iter++;
++      continue;
++    }
++
+     // TODO: Ensure that we don't let the callback use any of the list
+     // helpers, or we will have a deadlock.
+     cb_ret = bpf_iter_fn((u64)iter, (u64)node, (u64)0, (u64)0, (u64)0);
+@@ -639,6 +796,17 @@
+       break;
+     }
+ 
++    /* Before deferred processing too: that path dereferences node->folio.
++     * Do not rotate or change metadata for a migration-in-progress node.
++     */
++    if (cache_ext_list_node_migrating(node))
++    {
++      iter++;
++      if (reached_stop)
++        break;
++      continue;
++    }
++
+     if (cache_ext_list_node_consume_reclaim_deferred(memcg, node))
+     {
+       if (opts->deferred_mode == CACHE_EXT_ITERATE_HEAD)
+@@ -1084,6 +1252,11 @@
+     }
+     struct cache_ext_list_node* node = list_first_entry(
+         &list_ptr->head, struct cache_ext_list_node, node);
++    /* Leave its policy position untouched while migration owns the binding.
++     * Score any samples already obtained; do not repeatedly retry this head.
++     */
++    if (cache_ext_list_node_migrating(node))
++      break;
+     if (!cache_ext_list_node_try_pin(node))
+     {
+       list_move_tail(&node->node, &list_ptr->head);
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -51,6 +51,7 @@
+ #include <linux/sched/sysctl.h>
+ #include <linux/memory-tiers.h>
+ #include <linux/memcontrol.h>
++#include <linux/cache_ext.h>
+ 
+ #include <asm/tlbflush.h>
+ 
+@@ -407,6 +408,9 @@
+ 	int expected_count = folio_expected_refs(mapping, folio) + extra_count;
+ 	long nr = folio_nr_pages(folio);
+ 
++	if (!cache_ext_migration_mapping_ready(folio))
++		return -EAGAIN;
++
+ 	if (!mapping) {
+ 		/* Anonymous page without mapping */
+ 		if (folio_ref_count(folio) != expected_count)
+@@ -948,6 +952,7 @@
+ {
+ 	int rc = -EAGAIN;
+ 	bool is_lru = !__PageMovable(&src->page);
++	struct cache_ext_migration cache_ext_migration = {};
+ 
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(src), src);
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(dst), dst);
+@@ -955,6 +960,10 @@
+ 	if (likely(is_lru)) {
+ 		struct address_space *mapping = folio_mapping(src);
+ 
++		rc = cache_ext_migration_begin(src, dst, &cache_ext_migration);
++		if (rc)
++			return rc;
++
+ 		if (!mapping)
+ 			rc = migrate_folio(mapping, dst, src, mode);
+ 		else if (mapping->a_ops->migrate_folio)
+@@ -969,6 +978,12 @@
+ 								mode);
+ 		else
+ 			rc = fallback_migrate_folio(mapping, dst, src, mode);
++
++		/* Finish before src->mapping is cleared or src can be freed.
++		 * Both folios remain locked; failed migrations keep the old binding.
++		 */
++		cache_ext_migration_end(src, dst, &cache_ext_migration,
++					rc == MIGRATEPAGE_SUCCESS);
+ 	} else {
+ 		const struct movable_operations *mops;
+ 

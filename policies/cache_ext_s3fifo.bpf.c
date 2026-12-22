@@ -8,6 +8,35 @@
 
 char _license[] SEC("license") = "GPL";
 
+#if defined(S3FIFO_GENERATION_MODE_B) && S3FIFO_GENERATION_MODE_B != 1
+#error "Direct S3FIFO is B-only; use archived binaries for historical G comparisons"
+#endif
+/* B-only identity. Keep this field so the loader can reject a stale G skeleton.
+ * Admission defines ownership for this attachment. Runtime watchlist removal
+ * would need explicit ready-generation invalidation; this is not that API.
+ */
+const volatile __u32 generation_mode_b = 1;
+
+/* Only Direct S3FIFO changes backend. Keep LRU_HASH as an explicit control. */
+#ifndef S3FIFO_GHOST_FIFO
+#define S3FIFO_GHOST_FIFO 1
+#endif
+#if S3FIFO_GHOST_FIFO != 0 && S3FIFO_GHOST_FIFO != 1
+#error "S3FIFO_GHOST_FIFO must be 0 (LRU_HASH) or 1 (exact FIFO)"
+#endif
+const volatile __u32 ghost_fifo_backend = S3FIFO_GHOST_FIFO;
+const volatile __u32 ghost_capacity = 4000000;
+
+/* Compile-time selection: no per-operation mode branch in the BPF program. */
+#ifndef S3FIFO_GHOST_FOLIO_KEY
+#define S3FIFO_GHOST_FOLIO_KEY S3FIFO_GHOST_FIFO
+#endif
+#if (S3FIFO_GHOST_FOLIO_KEY != 0 && S3FIFO_GHOST_FOLIO_KEY != 1) || \
+    (S3FIFO_GHOST_FOLIO_KEY && !S3FIFO_GHOST_FIFO)
+#error "folio key requires the kernel FIFO ghost backend"
+#endif
+const volatile __u32 ghost_folio_key = S3FIFO_GHOST_FOLIO_KEY;
+
 #define ENOENT 2 /* include/uapi/asm-generic/errno-base.h */
 #define EEXIST 17
 #define ESTALE 116 /* include/uapi/asm-generic/errno.h */
@@ -44,10 +73,10 @@ static u64 small_list;
 s64 small_list_size = 0;
 s64 main_list_size = 0;
 
-/* Anomaly counters; accessed only counts failed node lookups, not hits.
- * Units: folios/events, not base pages. Accounting log revision 6.
+/* Accounting health counters and watched accessed failures. Revision 12 (B-only).
+ * Accessed counts failed ready-node lookups only, not hits or unique folios.
  */
-u32 admission_tracking_mask;
+u64 policy_generation;
 u64 diag_add_fail_list_missing;
 u64 diag_add_fail_node_invalid;
 u64 diag_add_fail_already_linked;
@@ -68,23 +97,44 @@ static inline bool is_folio_relevant(struct folio* folio)
 /*
  * Check if a folio is in the ghost map and delete the ghost entry.
  * We only check if an element is in the ghost map on inserting into the cache.
- * Relies on bpf_map_delete_elem() returning -ENOENT if the element is not found.
+ * Only a successful delete is a ghost hit; other errors are not evidence of
+ * history. Call only after validating that the folio has a usable node.
  */
 static inline bool folio_in_ghost(struct folio* folio)
 {
+#if S3FIFO_GHOST_FOLIO_KEY
+  return bpf_cache_ext_ghost_fifo_consume_folio(folio, policy_generation) == 1;
+#else
   struct ghost_entry key = {
-      .address_space = (u64)folio->mapping->host,
       .offset = folio->index,
   };
-  // TODO: handle non-ENOENT errors
-  return bpf_map_delete_elem(&ghost_map, &key) != -ENOENT;
+#if S3FIFO_GHOST_FIFO
+  /* A C cast retains the verifier's inode-pointer type. Read its exact bits
+   * into scalar stack memory before passing the u64 key to the kfunc.
+   * Do not consume history if the no-fault read fails.
+   */
+  if (bpf_probe_read_kernel(&key.address_space, sizeof(key.address_space),
+                            &folio->mapping->host))
+    return false;
+  return bpf_cache_ext_ghost_fifo_consume(folio, policy_generation,
+                                          key.address_space, key.offset) == 1;
+#else
+  key.address_space = (u64)folio->mapping->host;
+  return bpf_map_delete_elem(&ghost_map, &key) == 0;
+#endif
+#endif
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(s3fifo_init, struct mem_cgroup* memcg)
 {
-  admission_tracking_mask = bpf_cache_ext_admission_tracking_mask();
-  if (!admission_tracking_mask)
+  policy_generation = bpf_cache_ext_policy_generation(memcg);
+  if (!policy_generation)
     return -1;
+#if S3FIFO_GHOST_FIFO
+  int ghost_ret = bpf_cache_ext_ghost_fifo_init(memcg, ghost_capacity);
+  if (ghost_ret)
+    return ghost_ret;
+#endif
   main_list = bpf_cache_ext_ds_registry_new_list(memcg);
   if (main_list == 0)
   {
@@ -313,12 +363,15 @@ void BPF_STRUCT_OPS(s3fifo_evict_folios, struct cache_ext_eviction_ctx* eviction
 
 void BPF_STRUCT_OPS(s3fifo_folio_accessed, struct folio* folio)
 {
-  if (!is_folio_relevant(folio))
-    return;
-
-  struct cache_ext_list_node* node = bpf_cache_ext_folio_to_node(folio);
+  struct cache_ext_list_node* node =
+      bpf_cache_ext_folio_to_ready_node(folio, policy_generation);
   if (!node)
   {
+    /* Keep the historical watched-failure population; no query on ready hits.
+     * This is diagnostic filtering, not dynamic ownership invalidation.
+     */
+    if (!is_folio_relevant(folio))
+      return;
     __sync_fetch_and_add(&diag_accessed_node_missing, 1);
     return;
   }
@@ -336,25 +389,48 @@ void BPF_STRUCT_OPS(s3fifo_folios_evicted, struct cache_ext_evicted_ctx* ectx)
     if (!folio)
       continue;
 
-    u8 ghost_val = 0;
-
-    struct ghost_entry ghost_key = {
-        .address_space = (u64)folio->mapping->host,
-        .offset = folio->index,
-    };
-    bpf_map_update_elem(&ghost_map, &ghost_key, &ghost_val, BPF_ANY);
-
-    struct cache_ext_list_node* node = bpf_cache_ext_folio_to_node(folio);
+    /* filemap also reports removals of pages never admitted by this instance.
+     * Validate ownership before touching ghost history or its LRU locks.
+     * The removal hook runs before valid_folios_del invalidates the node.
+     */
+    struct cache_ext_list_node* node =
+        bpf_cache_ext_folio_to_ready_node(folio, policy_generation);
     if (!node)
       continue;
 
-    bool in_main = (bool)node->metadata[1];
-    bool admitted = !!(node->state.counter & admission_tracking_mask);
-    if (!admitted)
-      continue;
-    /* EVER_ADMITTED is sufficient for this fresh Direct policy attachment;
-     * it is not policy-generation ownership across live policy switching.
+    /* Preserve the existing ghost rule for BOTH small and main removals.
+     * A missing mapping cannot provide a ghost key, but must not suppress
+     * accounting for an already admitted node.
      */
+#if S3FIFO_GHOST_FOLIO_KEY
+    /* Failure skips only ghost history; queue accounting still runs below. */
+    bpf_cache_ext_ghost_fifo_record_ctx(ectx, i, policy_generation);
+#else
+    if (folio->mapping && folio->mapping->host)
+    {
+#if !S3FIFO_GHOST_FIFO
+      u8 ghost_val = 0;
+#endif
+      struct ghost_entry ghost_key = {
+          .offset = folio->index,
+      };
+#if S3FIFO_GHOST_FIFO
+      /* Same scalar-key conversion as consume. A failed key read skips only
+       * the ghost write: the admitted node must still debit its queue below.
+       */
+      if (!bpf_probe_read_kernel(&ghost_key.address_space, sizeof(ghost_key.address_space),
+                                 &folio->mapping->host))
+        bpf_cache_ext_ghost_fifo_record(folio, policy_generation,
+                                       ghost_key.address_space, ghost_key.offset);
+#else
+      ghost_key.address_space = (u64)folio->mapping->host;
+      bpf_map_update_elem(&ghost_map, &ghost_key, &ghost_val, BPF_ANY);
+#endif
+    }
+
+#endif
+    bool in_main = (bool)node->metadata[1];
+    /* Only this attachment's fully initialized nodes debit its counters. */
     if (in_main)
     {
       if (__sync_fetch_and_sub(&main_list_size, 1) <= 0)
@@ -377,10 +453,9 @@ void BPF_STRUCT_OPS(s3fifo_folio_added, struct folio* folio)
   if (!is_folio_relevant(folio))
     return;
 
-  bool is_ghost = folio_in_ghost(folio);
-  /* Obtain the node before changing counters or list membership. Keep ghost
-   * lookup/consumption in its original position, including failure cases.
-   * The filemap addition caller holds the folio locked through initialization.
+  /* Do not consume ghost history for a folio that cannot be admitted because
+   * it has no usable node. The filemap caller holds the folio locked through
+   * initialization. Later admission failures retain their existing handling.
    */
   struct cache_ext_list_node* node = bpf_cache_ext_folio_to_node(folio);
   if (!node)
@@ -388,6 +463,7 @@ void BPF_STRUCT_OPS(s3fifo_folio_added, struct folio* folio)
     __sync_fetch_and_add(&diag_pre_add_node_missing, 1);
     return;
   }
+  bool is_ghost = folio_in_ghost(folio);
   u64 list_to_add;
   if (is_ghost)
   {
@@ -400,12 +476,11 @@ void BPF_STRUCT_OPS(s3fifo_folio_added, struct folio* folio)
     __sync_fetch_and_add(&small_list_size, 1);
   }
 
-  int add_ret = bpf_cache_ext_list_add_tail(list_to_add, folio);
+  int add_ret = bpf_cache_ext_list_admit_tail(list_to_add, folio,
+                                              policy_generation, 0, is_ghost ? 1 : 0);
   if (add_ret)
   {
-    /* Only the failure path pays for reason classification. Old kernels
-     * return -1 for all causes; leave those in other, never guess a reason.
-     */
+    /* Keep basic failure accounting; -EEXIST does not prove a benign repeat. */
     if (add_ret == -ENOENT)
       __sync_fetch_and_add(&diag_add_fail_list_missing, 1);
     else if (add_ret == -ESTALE)
@@ -429,8 +504,7 @@ void BPF_STRUCT_OPS(s3fifo_folio_added, struct folio* folio)
     return;
   }
 
-  node->metadata[0] = 0;                /* freq */
-  node->metadata[1] = is_ghost ? 1 : 0; /* in_main */
+  /* Metadata was initialized before list visibility and generation publish. */
 }
 
 SEC(".struct_ops.link")

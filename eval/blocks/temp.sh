@@ -7,7 +7,7 @@ if [[ ${1:-} == --help ]]; then
     echo "Usage: $0 [dry_run=true] [results_dir=NEW_PATH]"
     echo "Environment: TRACE=src2_2 CGROUP_PCT=30 CPU=1 REPETITIONS=1 PAUSE_SECONDS=10"
     echo "             BACKING=PATH SEED=PATH TEST_MEMORY=true MEMORY_INTERVAL=1"
-    echo "Each repetition: L F F L F L L F; no_perf, policy-only, full trace."
+    echo "Each repetition: L F F L F L L F; no_perf, policy-only, full trace, generation B."
     exit 0
 fi
 TRACE=${TRACE:-src2_2}

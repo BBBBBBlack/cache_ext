@@ -1,0 +1,63 @@
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -262,6 +262,11 @@
+  */
+ struct cache_ext_list_node* cache_ext_list_node_alloc(struct folio* folio);
+ void cache_ext_list_node_free(struct cache_ext_list_node* node);
++/* Non-NULL node already marked removed, with ready_generation cleared.
++ * Caller must keep the node alive (e.g. RCU) against concurrent final unpin
++ * or teardown. This only attempts final release; it does not unlink the node.
++ */
++void cache_ext_list_node_free_removed(struct cache_ext_list_node* node);
+ bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node);
+ void cache_ext_list_node_unpin(struct cache_ext_list_node* node);
+ 
+--- a/mm/cache_ext_ds.c
++++ b/mm/cache_ext_ds.c
+@@ -102,16 +102,21 @@
+   return node;
+ }
+ 
++void cache_ext_list_node_free_removed(struct cache_ext_list_node* node)
++{
++  if (atomic_read(&node->pin_count) > 0)
++    return;
++
++  if (cache_ext_list_node_try_mark_freed(node))
++    kfree_rcu(node, rcu);
++}
++
+ void cache_ext_list_node_free(struct cache_ext_list_node* node)
+ {
+   if (!node)
+     return;
+   cache_ext_list_node_mark_removed(node);
+-  if (atomic_read(&node->pin_count) > 0)
+-    return;
+-
+-  if (cache_ext_list_node_try_mark_freed(node))
+-    kfree_rcu(node, rcu);
++  cache_ext_list_node_free_removed(node);
+ }
+ 
+ bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node)
+@@ -1776,7 +1781,7 @@
+       list_del_init(&node->node);
+     list_del_init(&node->all_node);
+     atomic64_dec(&registry->nr_nodes);
+-    cache_ext_list_node_free(node);
++    cache_ext_list_node_free_removed(node);
+   }
+   spin_unlock(&registry->all_nodes_lock);
+ 
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -425,7 +425,7 @@
+ 	}
+ 	spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
+ 
+-	cache_ext_list_node_free(node);
++	cache_ext_list_node_free_removed(node);
+ }
+ 
+ void valid_folios_clear_list(struct valid_folios_set *valid_folios_set) {

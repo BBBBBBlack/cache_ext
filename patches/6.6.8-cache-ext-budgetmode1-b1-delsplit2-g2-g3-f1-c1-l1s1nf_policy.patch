@@ -1,0 +1,389 @@
+--- a/policies/cache_ext_fifo.bpf.c
++++ b/policies/cache_ext_fifo.bpf.c
+@@ -46,21 +46,22 @@
+   return 0;
+ }
+ 
+-static int bpf_fifo_evict_cb(int idx, struct cache_ext_list_node* a)
++/* l1s1nf: the callback gets the folio itself. */
++static int bpf_fifo_evict_cb(int idx, struct folio* folio)
+ {
+-  if (!folio_test_uptodate(a->folio))
++  if (!folio_test_uptodate(folio))
+   {
+     fifo_cb_skip_not_uptodate++;
+     return CACHE_EXT_CONTINUE_ITER;
+   }
+ 
+-  if (!folio_test_lru(a->folio))
++  if (!folio_test_lru(folio))
+   {
+     fifo_cb_skip_not_lru++;
+     return CACHE_EXT_CONTINUE_ITER;
+   }
+ 
+-  if (folio_test_writeback(a->folio))
++  if (folio_test_writeback(folio))
+   {
+     fifo_cb_skip_writeback++;
+     return CACHE_EXT_CONTINUE_ITER;
+--- a/policies/cache_ext_l1_torture.bpf.c
++++ b/policies/cache_ext_l1_torture.bpf.c
+@@ -15,6 +15,8 @@
+  * twice from init (expect 0, then -EALREADY) and once from the first
+  * evict_folios call (expect -EPERM). The order names the first list only.
+  *
++ * l1s1nf: the list callback gets the folio itself.
++ *
+  * Test-only. Not an experiment policy.
+  */
+ #include "vmlinux.h"
+@@ -94,10 +96,10 @@
+   return 0;
+ }
+ 
+-static int l1t_evict_cb(int idx, struct cache_ext_list_node* a)
++static int l1t_evict_cb(int idx, struct folio* folio)
+ {
+-  if (!folio_test_uptodate(a->folio) || !folio_test_lru(a->folio) ||
+-      folio_test_writeback(a->folio))
++  if (!folio_test_uptodate(folio) || !folio_test_lru(folio) ||
++      folio_test_writeback(folio))
+     return CACHE_EXT_CONTINUE_ITER;
+   return CACHE_EXT_EVICT_NODE;
+ }
+--- /dev/null
++++ b/policies/cache_ext_l1s1nf_reject.bpf.c
+@@ -0,0 +1,50 @@
++/*
++ * l1s1nf negative test (scripts/L1_NODE_FREE_PROPOSAL.en.md §8): the list
++ * callback writes folio->flags. The folio is trusted for reading only; struct
++ * folio is not in cache_ext's btf_struct_access allow-list, so the verifier
++ * must refuse the object. Never attached. Test-only.
++ */
++#include "vmlinux.h"
++#include <bpf/bpf_core_read.h>
++#include <bpf/bpf_helpers.h>
++#include <bpf/bpf_tracing.h>
++
++#include "cache_ext_lib.bpf.h"
++
++char _license[] SEC("license") = "GPL";
++
++static u64 main_list;
++
++s32 BPF_STRUCT_OPS_SLEEPABLE(l1s1nf_reject_init, struct mem_cgroup* memcg)
++{
++  main_list = bpf_cache_ext_ds_registry_new_list(memcg);
++  return main_list ? 0 : -1;
++}
++
++static int l1s1nf_reject_cb(int idx, struct folio* folio)
++{
++  folio->flags = 0; /* the write the verifier must refuse */
++  return CACHE_EXT_CONTINUE_ITER;
++}
++
++void BPF_STRUCT_OPS(l1s1nf_reject_evict_folios, struct cache_ext_eviction_ctx* eviction_ctx,
++                    struct mem_cgroup* memcg)
++{
++  bpf_cache_ext_list_iterate(memcg, main_list, l1s1nf_reject_cb, eviction_ctx);
++}
++
++void BPF_STRUCT_OPS(l1s1nf_reject_folios_evicted, struct cache_ext_evicted_ctx* ectx)
++{
++}
++
++void BPF_STRUCT_OPS(l1s1nf_reject_folio_added, struct folio* folio)
++{
++}
++
++SEC(".struct_ops.link")
++struct cache_ext_ops l1s1nf_reject_ops = {
++    .init = (void*)l1s1nf_reject_init,
++    .evict_folios = (void*)l1s1nf_reject_evict_folios,
++    .folios_evicted = (void*)l1s1nf_reject_folios_evicted,
++    .folio_added = (void*)l1s1nf_reject_folio_added,
++};
+--- /dev/null
++++ b/policies/cache_ext_l1s1nf_reject.c
+@@ -0,0 +1,34 @@
++// l1s1nf negative test loader (test-only). See cache_ext_l1s1nf_reject.bpf.c.
++// Usage: ./cache_ext_l1s1nf_reject.out
++// Opens and loads the object without attaching it. Prints one line,
++// "[l1s1nf reject] load=<ret> verdict=<rejected|loaded|error>", and exits
++// 0 when the load fails with -EACCES (the verifier refused the write), 1 when it
++// loads, 2 on any other error.
++#include <bpf/libbpf.h>
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++
++typedef uint64_t u64;
++
++#include "cache_ext_l1s1nf_reject.skel.h"
++
++int main(void)
++{
++	struct cache_ext_l1s1nf_reject_bpf *skel;
++	int ret;
++
++	skel = cache_ext_l1s1nf_reject_bpf__open();
++	if (!skel) {
++		printf("[l1s1nf reject] load=%d verdict=error\n", -errno);
++		return 2;
++	}
++	ret = cache_ext_l1s1nf_reject_bpf__load(skel);
++	cache_ext_l1s1nf_reject_bpf__destroy(skel);
++	if (ret == -EACCES) {
++		printf("[l1s1nf reject] load=%d verdict=rejected\n", ret);
++		return 0;
++	}
++	printf("[l1s1nf reject] load=%d verdict=%s\n", ret, ret ? "error" : "loaded");
++	return ret ? 2 : 1;
++}
+--- a/policies/cache_ext_lib.bpf.h
++++ b/policies/cache_ext_lib.bpf.h
+@@ -151,29 +151,19 @@
+                                   u64 key0, u64 key1) __ksym;
+ int bpf_cache_ext_ghost_fifo_consume(struct folio* folio, u64 generation,
+                                    u64 key0, u64 key1) __ksym;
+-struct cache_ext_list_node*
+-bpf_cache_ext_folio_to_ready_node(struct folio* folio, u64 generation) __ksym;
+ int bpf_cache_ext_list_del(struct folio* folio) __ksym;
+-int bpf_cache_ext_list_move(u64 list, struct folio* folio, bool tail) __ksym;
+-struct folio* bpf_cache_ext_list_pop(u64 list, bool tail) __ksym;
+-int bpf_cache_ext_list_iterate_scan(
+-    struct mem_cgroup* memcg, u64 list,
+-    int(iter_fn)(int idx, struct cache_ext_list_node* node)) __ksym;
++/* l1s1nf: the callback gets the folio itself, trusted for the call (the walker
++ * holds lru_lock). Read it (folio_test_*()) and pass it to kfuncs; per-folio
++ * values only through bpf_cache_ext_folio_meta_*(). Writing folio fields and
++ * keeping the pointer are refused by the verifier.
++ */
+ int bpf_cache_ext_list_iterate(struct mem_cgroup* memcg, u64 list,
+-                               int(iter_fn)(int idx, struct cache_ext_list_node* node),
++                               int(iter_fn)(int idx, struct folio* folio),
+                                struct cache_ext_eviction_ctx* ctx__opt) __ksym;
+ int bpf_cache_ext_list_iterate_extended(struct mem_cgroup* memcg, u64 list,
+-                                        int(iter_fn)(int idx, struct cache_ext_list_node* node),
++                                        int(iter_fn)(int idx, struct folio* folio),
+                                         struct cache_ext_iterate_opts* opts,
+                                         struct cache_ext_eviction_ctx* ctx) __ksym;
+-int bpf_cache_ext_list_sample(struct mem_cgroup* memcg, u64 list,
+-                              s64(score_fn)(struct cache_ext_list_node* a),
+-                              struct sampling_options* opts,
+-                              struct cache_ext_eviction_ctx* ctx) __ksym;
+-int bpf_cache_ext_list_sample_extended(struct mem_cgroup* memcg, u64 list,
+-                                       s64(score_fn)(struct cache_ext_list_node* a),
+-                                       struct cache_ext_sample_opts* opts,
+-                                       struct cache_ext_eviction_ctx* ctx) __ksym;
+ u64 bpf_cache_ext_ds_registry_new_list(struct mem_cgroup* memcg) __ksym;
+ u64 bpf_cache_ext_ds_registry_new_list_from_folio(struct folio* folio) __ksym;
+ 
+@@ -187,22 +177,22 @@
+ struct cache_ext_evicted_ctx* bpf_cache_ext_handle_to_evicted_ctx(u64 handle, u64 secret_key) __ksym;
+ struct mem_cgroup* bpf_cgroup_to_memcg(struct cgroup* cgrp) __ksym;
+ struct mem_cgroup* bpf_cache_ext_folio_to_memcg(struct folio* folio) __ksym;
+-struct cache_ext_list_node* bpf_cache_ext_folio_to_node(struct folio* folio) __ksym;
+ u32 bpf_cache_ext_admission_tracking_mask(void) __ksym;
+-int bpf_cache_ext_folio_set_metadata(struct folio* folio, void* data, u32 data__sz) __ksym;
+-u64 bpf_cache_ext_folio_add_metadata(struct folio* folio, u32 idx, u64 val) __ksym;
+-int bpf_cache_ext_node_set_metadata(struct cache_ext_list_node* node, void* data, u32 data__sz) __ksym;
+-u64 bpf_cache_ext_node_add_metadata(struct cache_ext_list_node* node, u32 idx, u64 val) __ksym;
+-/* cache_ext L1 accessors, both backends (kernel -l1 and later). 0 on success;
+- * -ENOENT when this attach (generation) has not admitted the folio, which is
+- * what folio_to_ready_node returning NULL means. Values are signed 24-bit and
+- * saturate. meta_add saturates at min(cap, 2^23 - 1) in one atomic step.
+- * Initialize *val before meta_get: the verifier reads the stack slot.
++/* cache_ext L1 accessors (kernel -l1 and later). 0 on success; -ENOENT when
++ * this attach (generation) has not admitted the folio. Values are signed
++ * 24-bit and saturate. meta_add saturates at min(cap, 2^23 - 1) in one atomic
++ * step. Initialize *val before meta_get: the verifier reads the stack slot.
+  */
+ int bpf_cache_ext_folio_meta_get(struct folio* folio, u32 idx, u64 generation,
+                                  s64* val) __ksym;
+ int bpf_cache_ext_folio_meta_add(struct folio* folio, u32 idx, s64 delta, s64 cap,
+                                  u64 generation) __ksym;
++/* l1s1nf: meta_add returning the value it stored, or CACHE_EXT_META_ERR (S64_MIN)
++ * for a bad index or a folio this attach has not admitted.
++ */
++#define CACHE_EXT_META_ERR (-9223372036854775807LL - 1)
++s64 bpf_cache_ext_folio_meta_add_return(struct folio* folio, u32 idx, s64 delta,
++                                        s64 cap, u64 generation) __ksym;
+ int bpf_cache_ext_folio_meta_set(struct folio* folio, u32 idx, s64 value,
+                                  u64 generation) __ksym;
+ /* 1 if admission can be attempted (replaces a folio_to_node() pre-check). */
+--- a/policies/cache_ext_s3fifo.bpf.c
++++ b/policies/cache_ext_s3fifo.bpf.c
+@@ -83,6 +83,8 @@
+ #define ESTALE 116 /* include/uapi/asm-generic/errno.h */
+ #define INT64_MAX (9223372036854775807LL)
+ #define S3FIFO_DIRTY_FREQ_PENALTY 1LL
++/* l1s1nf: the 24-bit metadata maximum; bounds meta_add_return's decrement. */
++#define S3FIFO_META_MAX ((1LL << 23) - 1)
+ 
+ // Set from userspace. In terms of number of pages.
+ // TODO: change
+@@ -126,6 +128,10 @@
+ u64 diag_accessed_node_missing;
+ u64 diag_small_negative_updates;
+ u64 diag_main_negative_updates;
++/* l1s1nf: list callbacks whose metadata kfunc failed (a folio on our lists that
++ * this attach has not admitted). Expected 0: the lists start empty at attach.
++ */
++u64 diag_cb_meta_missing;
+ 
+ /* C1 shadow-build counters, one cache line per CPU slot: plain increments,
+  * no shared atomic on the add path. Exact under PREEMPT_VOLUNTARY (hooks do
+@@ -340,41 +346,32 @@
+   return 0;
+ }
+ 
+-static s64 bpf_s3fifo_score_main_fn(struct cache_ext_list_node* a)
++static int bpf_s3fifo_score_small_fn(int idx, struct folio* folio)
+ {
+-  if (!folio_test_uptodate(a->folio) || !folio_test_lru(a->folio))
+-    return INT64_MAX;
+-
+-  if (folio_test_writeback(a->folio))
+-    return INT64_MAX;
+-
+-  s64 freq = __sync_sub_and_fetch(&a->metadata[0], 1);
+-  if (folio_test_dirty(a->folio))
+-    freq += S3FIFO_DIRTY_FREQ_PENALTY;
+-
+-  return freq;
+-}
++  s64 freq = 0;
+ 
+-static int bpf_s3fifo_score_small_fn(int idx, struct cache_ext_list_node* a)
+-{
+-  if (!folio_test_uptodate(a->folio) || !folio_test_lru(a->folio) ||
+-      folio_test_writeback(a->folio))
++  if (!folio_test_uptodate(folio) || !folio_test_lru(folio) ||
++      folio_test_writeback(folio))
+   {
+     /* evict_small moves every CONTINUE node to main, including these
+      * temporarily ineligible folios. Match folios_evicted accounting.
+      */
+-    // a->metadata[1] = 1;
+-    // return CACHE_EXT_CONTINUE_ITER;
++    return CACHE_EXT_RETRY_LATER;
++  }
++
++  /* l1s1nf: metadata through the kfuncs; not this attach's: leave it. */
++  if (bpf_cache_ext_folio_meta_get(folio, 0, policy_generation, &freq))
++  {
++    __sync_fetch_and_add(&diag_cb_meta_missing, 1);
+     return CACHE_EXT_RETRY_LATER;
+   }
+ 
+   // Move to main list if freq > 1
+-  s64 freq = (s64)a->metadata[0];
+-  if (folio_test_dirty(a->folio))
++  if (folio_test_dirty(folio))
+     freq += S3FIFO_DIRTY_FREQ_PENALTY;
+   if (freq > 1)
+   {
+-    a->metadata[1] = 1;
++    bpf_cache_ext_folio_meta_set(folio, 1, 1, policy_generation); /* promoted */
+     return CACHE_EXT_CONTINUE_ITER;
+   }
+ 
+@@ -382,46 +379,33 @@
+   return CACHE_EXT_EVICT_NODE;
+ }
+ 
+-static void evict_main(struct cache_ext_eviction_ctx* eviction_ctx, struct mem_cgroup* memcg)
+-{
+-  /*
+-   * Iterate from head. If freq > 0, move to tail, freq--.
+-   * Otherwise, evict. (When evicting, move to tail in the meantime).
+-   */
+-
+-  struct sampling_options opts = {
+-      .sample_size = 10,
+-  };
+-
+-  if (bpf_cache_ext_list_sample(memcg, main_list, bpf_s3fifo_score_main_fn, &opts,
+-                                eviction_ctx))
+-  {
+-    bpf_printk("cache_ext: evict: Failed to sample main_list\n");
+-    return;
+-  }
+-
+-  // if (__sync_sub_and_fetch(&main_list_size, eviction_ctx->nr_folios_to_evict) < 0)
+-  // 	main_list_size = 0;
+-}
+-
+-#define MAIN_ITER_FN(id)                                                                \
+-  static int bpf_s3fifo_score_main_iter_fn_##id(int idx, struct cache_ext_list_node* a) \
+-  {                                                                                     \
+-    if (!folio_test_uptodate(a->folio) || !folio_test_lru(a->folio))                    \
+-      return CACHE_EXT_RETRY_LATER;                                                     \
+-                                                                                        \
+-    if (folio_test_writeback(a->folio))                                                 \
+-      return CACHE_EXT_RETRY_LATER;                                                     \
+-                                                                                        \
+-    s64 freq = __sync_sub_and_fetch(&a->metadata[0], 1);                                \
+-    if (folio_test_dirty(a->folio))                                                     \
+-      freq += S3FIFO_DIRTY_FREQ_PENALTY;                                                \
+-    if (freq < id)                                                                      \
+-    {                                                                                   \
+-      return CACHE_EXT_EVICT_NODE;                                                      \
+-    }                                                                                   \
+-                                                                                        \
+-    return CACHE_EXT_CONTINUE_ITER;                                                     \
++/* l1s1nf: decrement and test in one kfunc call (was the view's metadata[0]). */
++#define MAIN_ITER_FN(id)                                                              \
++  static int bpf_s3fifo_score_main_iter_fn_##id(int idx, struct folio* folio)         \
++  {                                                                                   \
++    s64 freq;                                                                         \
++                                                                                      \
++    if (!folio_test_uptodate(folio) || !folio_test_lru(folio))                        \
++      return CACHE_EXT_RETRY_LATER;                                                   \
++                                                                                      \
++    if (folio_test_writeback(folio))                                                  \
++      return CACHE_EXT_RETRY_LATER;                                                   \
++                                                                                      \
++    freq = bpf_cache_ext_folio_meta_add_return(folio, 0, -1, S3FIFO_META_MAX,         \
++                                               policy_generation);                    \
++    if (freq == CACHE_EXT_META_ERR)                                                   \
++    {                                                                                 \
++      __sync_fetch_and_add(&diag_cb_meta_missing, 1);                                 \
++      return CACHE_EXT_RETRY_LATER;                                                   \
++    }                                                                                 \
++    if (folio_test_dirty(folio))                                                      \
++      freq += S3FIFO_DIRTY_FREQ_PENALTY;                                              \
++    if (freq < id)                                                                    \
++    {                                                                                 \
++      return CACHE_EXT_EVICT_NODE;                                                    \
++    }                                                                                 \
++                                                                                      \
++    return CACHE_EXT_CONTINUE_ITER;                                                   \
+   }
+ 
+ MAIN_ITER_FN(0)
+--- a/policies/cache_ext_s3fifo.c
++++ b/policies/cache_ext_s3fifo.c
+@@ -120,7 +120,8 @@
+ 	       "add_fail_total=%llu pre_add_node_missing=%llu accessed_node_missing=%llu "
+ 	       "add_fail_list_missing=%llu add_fail_node_invalid=%llu "
+ 	       "add_fail_already_linked=%llu add_fail_other=%llu "
+-	       "small_negative_updates=%llu main_negative_updates=%llu\n",
++	       "small_negative_updates=%llu main_negative_updates=%llu "
++	       "cb_meta_missing=%llu\n",
+ 	       phase, (unsigned long long)mono.tv_sec * 1000000000ULL + mono.tv_nsec,
+ 	       (unsigned long long)real.tv_sec * 1000000000ULL + real.tv_nsec,
+ 	       (unsigned long long)SNAP(policy_generation),
+@@ -130,7 +131,8 @@
+ 	       (unsigned long long)SNAP(diag_accessed_node_missing),
+ 	       list_missing, node_invalid, already_linked, other,
+ 	       (unsigned long long)SNAP(diag_small_negative_updates),
+-	       (unsigned long long)SNAP(diag_main_negative_updates));
++	       (unsigned long long)SNAP(diag_main_negative_updates),
++	       (unsigned long long)SNAP(diag_cb_meta_missing));
+ 	print_shadow_stats(skel, phase);
+ #undef SNAP
+ 	fflush(stdout);

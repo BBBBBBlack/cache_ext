@@ -1,0 +1,73 @@
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -6720,6 +6720,35 @@
+  * cache_ext *************************************************************
+  *****************************************************************************/
+ 
++/* Candidate slots per LRU-lock segment, independent of the 32-slot policy
++ * batch. Snapshot once per reclaim invocation; pins are still drained only
++ * after isolation of the complete batch. 32 preserves the original F2 span.
++ */
++static unsigned int cache_ext_lru_lock_batch __read_mostly = 32;
++
++static int cache_ext_set_lru_lock_batch(const char *val,
++                                      const struct kernel_param *kp)
++{
++  unsigned int batch;
++  int ret = kstrtouint(val, 0, &batch);
++
++  if (ret)
++    return ret;
++  if (!batch || batch > 32)
++    return -EINVAL;
++  WRITE_ONCE(*(unsigned int *)kp->arg, batch);
++  return 0;
++}
++
++static const struct kernel_param_ops cache_ext_lru_lock_batch_ops = {
++  .set = cache_ext_set_lru_lock_batch,
++  .get = param_get_uint,
++};
++module_param_cb(cache_ext_lru_lock_batch, &cache_ext_lru_lock_batch_ops,
++                &cache_ext_lru_lock_batch, 0644);
++MODULE_PARM_DESC(cache_ext_lru_lock_batch,
++                "cache_ext isolation candidate slots per LRU lock segment (1..32)");
++
+ /* Caller owns an ordinary candidate pin: its folio reference keeps this folio
+  * alive and its node pin excludes migration rebinding through isolation.
+  * Success transfers that existing reference to the native reclaim list;
+@@ -6787,6 +6816,7 @@
+   unsigned long nr_taken_pages = 0, nr_file_taken_pages = 0;
+   struct reclaim_stat total_reclaim_stat = { };
+   struct cache_ext_eviction_ctx ctx;
++  unsigned int lock_batch = READ_ONCE(cache_ext_lru_lock_batch);
+   pr_debug("cache_ext: Trying to evict %lu pages\n", request_nr_to_evict);
+   while (request_nr_to_evict > 0)
+   {
+@@ -6795,6 +6825,7 @@
+     unsigned long batch_file_taken_pages = 0;
+     struct lruvec *locked_lruvec = NULL;
+     unsigned long isolated_mask = 0;
++    unsigned int next_unlock = lock_batch;
+ 
+     memset(&ctx, 0, sizeof(ctx));
+     ctx.request_nr_folios_to_evict = request_nr_to_evict_batch;
+@@ -6829,6 +6860,18 @@
+       struct cache_ext_list_node* pinned_node = ctx.nodes_to_evict[i];
+       struct folio* trusted_folio_ptr;
+       unsigned long nr_pages;
++
++      /* Count slots, including failures, so even an unsuccessful suffix
++       * cannot extend a segment beyond lock_batch candidate examinations.
++       * No division/modulo and no extra per-folio context are needed.
++       */
++      if (i == next_unlock)
++      {
++        if (locked_lruvec)
++          unlock_page_lruvec_irq(locked_lruvec);
++        locked_lruvec = NULL;
++        next_unlock += lock_batch;
++      }
+ 
+       /*
+        * The policy-visible folio pointer is not trusted by itself. The

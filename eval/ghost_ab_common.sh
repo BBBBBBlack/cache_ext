@@ -1,6 +1,6 @@
 #!/bin/bash
 # Shared by the blocks and Twitter temporary ghost experiments. Source only.
-# L/F describe the ghost backend; BOTH use generation mode G.
+# L/F describe the ghost backend; BOTH use the B-only accessed path.
 ORDER=(L F F L F L L F)
 DRY_RUN=${DRY_RUN:-false}
 REPETITIONS=${REPETITIONS:-1}  # Each repetition is a complete eight-arm block.
@@ -23,7 +23,7 @@ ghost_parse_args() {
 }
 
 ghost_prepare() {
-    echo "[Info] L=BPF LRU ghost; F=kernel FIFO ghost; both generation G"
+    echo "[Info] L=BPF LRU ghost; F=kernel FIFO ghost; both generation B"
     echo "[Info] Sequence: ${ORDER[*]}; eight-arm blocks: $REPETITIONS; results: $RESULTS_DIR"
     if [[ $DRY_RUN == true ]]; then
         echo "[Dry-run] No builds, directory creation, data preparation or benchmarks."
@@ -46,9 +46,8 @@ ghost_prepare() {
     for arm in L F; do
         backend=lru
         [[ $arm != F ]] || backend=fifo
-        # Explicit G in both binaries. Make expands $(ARCH), not the shell.
+        # Both backends use B. Generation is no longer a build-time choice.
         make -C "$BASE_DIR/policies" "S3FIFO_GHOST_BACKEND=$backend" \
-            'CFLAGS=-O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_$(ARCH) -c -g -Wall -DS3FIFO_GENERATION_MODE_B=0' \
             cache_ext_s3fifo.out > "$RESULTS_DIR/build_$arm.log" 2>&1 || {
                 tail -n 30 "$RESULTS_DIR/build_$arm.log" >&2; return 1;
             }

@@ -66,5 +66,6 @@ perf.data*
 # traces
 *.dat
 
-# vmlinux.h
+# The isolated C1/L1 builds copy this header before compiling policies.
 vmlinux.h
+!/vmlinux.h

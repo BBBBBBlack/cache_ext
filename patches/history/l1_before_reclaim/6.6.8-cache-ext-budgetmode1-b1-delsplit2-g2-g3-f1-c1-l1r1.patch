@@ -1,0 +1,460 @@
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -406,8 +406,8 @@
+                                    struct cache_ext_reclaim_stats* stats,
+                                    struct scan_control* sc);
+ unsigned long cache_ext_lruvec_fallback(struct lruvec* lruvec, unsigned long nr_to_scan,
+-                                        unsigned long goal, int reclaim_idx,
+-                                        struct scan_control* sc);
++                                        unsigned long goal, struct scan_control* sc,
++                                        unsigned long* nr_scanned);
+ bool cache_ext_folio_mark_reclaim_deferred(struct folio* folio);
+ 
+ /* Kfunc backends, called from mm/cache_ext_ds.c after the backend check. */
+--- a/include/linux/cache_ext_state.h
++++ b/include/linux/cache_ext_state.h
+@@ -36,6 +36,7 @@
+ #include <linux/list.h>
+ #include <linux/minmax.h>
+ #include <linux/types.h>
++#include <generated/bounds.h>
+ 
+ #define CE_NR_LISTS		8	/* id 0 = unmanaged; 1..7 usable */
+ #define CE_ID_BITS		3	/* ilog2(CE_NR_LISTS) */
+@@ -62,11 +63,12 @@
+  * Policy lists of one lruvec. head = hot end, tail = cold end, as the native
+  * LRU lists. Pages are linked through folio->lru and counted as
+  * LRU_INACTIVE_FILE in the lruvec and zone sizes. All fields are written under
+- * lruvec->lru_lock; nr_pages is also read without it as an estimate.
++ * lruvec->lru_lock; both counts are also read as unlocked estimates.
+  */
+ struct cache_ext_lruvec {
+ 	struct list_head	lists[CE_NR_LISTS];	/* [0] unused */
+ 	unsigned long		nr_pages[CE_NR_LISTS];
++	unsigned long		nr_zone[MAX_NR_ZONES];	/* all policy lists combined */
+ 	bool			enabled;		/* links allowed */
+ 	u8			epoch;			/* generation & 0xff */
+ };
+@@ -79,7 +81,20 @@
+ 		INIT_LIST_HEAD(&ce->lists[i]);
+ }
+ 
+-/* Pages on the policy lists; unlocked estimate. */
++/* Match the zone range of lruvec_lru_size(). Writers hold lru_lock.
++ * Moving between two policy lists does not change zone membership.
++ */
++static inline unsigned long ce_managed_through(const struct cache_ext_lruvec *ce,
++					      int reclaim_idx)
++{
++	unsigned long sum = 0;
++	int zid;
++
++	for (zid = 0; zid <= reclaim_idx && zid < MAX_NR_ZONES; zid++)
++		sum += READ_ONCE(ce->nr_zone[zid]);
++	return sum;
++}
++
+ static inline unsigned long cache_ext_lruvec_managed(const struct cache_ext_lruvec *ce)
+ {
+ 	unsigned long sum = 0;
+--- a/include/linux/mm_inline.h
++++ b/include/linux/mm_inline.h
+@@ -358,6 +358,7 @@
+ 	else
+ 		list_add(&folio->lru, &lruvec->ce.lists[id]);		/* hot end */
+ 	lruvec->ce.nr_pages[id] += nr;
++	lruvec->ce.nr_zone[folio_zonenum(folio)] += nr;
+ 	return true;
+ }
+ 
+@@ -374,6 +375,7 @@
+ 	list_del(&folio->lru);
+ 	update_lru_size(lruvec, LRU_INACTIVE_FILE, folio_zonenum(folio), -nr);
+ 	lruvec->ce.nr_pages[id] -= nr;
++	lruvec->ce.nr_zone[folio_zonenum(folio)] -= nr;
+ 	return true;
+ }
+ 
+--- a/mm/cache_ext_lruvec.c
++++ b/mm/cache_ext_lruvec.c
+@@ -19,7 +19,7 @@
+  *                 ctx->folios_to_evict[]; no reclaim code
+  *   sink          ce_sink_take: what EVICT does to a folio, under lru_lock
+  *   reclaim       cache_ext_l1_reclaim and cache_ext_lruvec_fallback own the
+- *                 sink's list and pass it to reclaim_pages_with_stats()
++ *                 sink's list and pass it to cache_ext_reclaim_lruvec()
+  */
+ 
+ #include <linux/bpf.h>
+@@ -40,6 +40,7 @@
+ /* What EVICT does to a folio. The reclaim entry owns @out. */
+ struct ce_sink {
+ 	enum ce_sink_kind { CE_SINK_ISOLATE } kind;	/* a later milestone may add kinds */
++	struct ce_scan_limits limits;
+ 	struct list_head *out;				/* CE_SINK_ISOLATE: the taken folios */
+ 	unsigned long nr_taken;				/* pages */
+ 	unsigned long nr_folios;
+@@ -314,6 +315,7 @@
+ static void ce_to_native(struct lruvec *lruvec, struct folio *folio, unsigned int id)
+ {
+ 	lruvec->ce.nr_pages[id] -= folio_nr_pages(folio);
++	lruvec->ce.nr_zone[folio_zonenum(folio)] -= folio_nr_pages(folio);
+ 	WRITE_ONCE(folio->cache_ext_state, 0);
+ 	list_move(&folio->lru, &lruvec->lists[LRU_INACTIVE_FILE]);
+ }
+@@ -341,6 +343,25 @@
+  * Sink
+  *****************************************************************************/
+ 
++/* Same eligibility and scan charging as isolate_lru_folios(). A mapped
++ * folio in a no-unmap scan costs a credit, but must not reach the policy.
++ */
++static inline bool ce_skip_zone(const struct ce_scan_limits *limits, struct folio *folio)
++{
++	if ((int)folio_zonenum(folio) > limits->reclaim_idx)
++		return true;
++#ifdef CONFIG_CMA
++	return cache_ext_skip_cma(folio, limits->sc);
++#else
++	return false;
++#endif
++}
++
++static inline bool ce_skip_mapped(const struct ce_scan_limits *limits, struct folio *folio)
++{
++	return !limits->may_unmap && folio_mapped(folio);
++}
++
+ /*
+  * Caller holds lruvec->lru_lock. Returns true if the folio left its list.
+  * The isolation step is isolate_lru_folios()'s: the folio_put() under lru_lock
+@@ -359,6 +380,12 @@
+ 			return false;
+ 		}
+ 		ce_lruvec_del(lruvec, folio);		/* nr_pages and zone size */
++		/* L1 never activates linked folios. Keep the generic path's
++		 * clear on the exceptional path without a second list walk.
++		 */
++		if (unlikely(folio_test_active(folio)))
++			folio_clear_active(folio);
++		VM_BUG_ON_FOLIO(folio_pgdat(folio) != lruvec_pgdat(lruvec), folio);
+ 		list_add(&folio->lru, s->out);
+ 		s->nr_taken += folio_nr_pages(folio);
+ 		s->nr_folios++;
+@@ -472,6 +499,16 @@
+ 			ret = CACHE_EXT_MAX_ITER_REACHED;
+ 			break;
+ 		}
++		/* Do not mutate metadata, queue order or deferred state for
++		 * a folio outside this reclaim context. Still bound the walk.
++		 */
++		if (call->sink && (ce_skip_zone(&call->sink->limits, folio) ||
++				   ce_skip_mapped(&call->sink->limits, folio))) {
++			iter++;
++			if (reached_stop)
++				break;
++			continue;
++		}
+ 		if (check_deferred && ce_consume_deferred(call->memcg, folio)) {
+ 			ce_move(lruvec, folio, id, to[2], opts->deferred_mode);
+ 			opts->nr_folios_deferred++;
+@@ -626,7 +663,7 @@
+ /*
+  * Replaces the node backend's pin loop for one cache_ext reclaim invocation.
+  * The pages the sink takes stay on this function's list and always go to
+- * reclaim_pages_with_stats(), whatever the program returned: they hold a
++ * cache_ext_reclaim_lruvec(), whatever the program returned: they hold a
+  * reference and have PG_lru clear.
+  */
+ unsigned long cache_ext_l1_reclaim(struct lruvec *lruvec, unsigned long request,
+@@ -635,7 +672,10 @@
+ 				   struct scan_control *sc)
+ {
+ 	LIST_HEAD(isolated);
+-	struct ce_sink sink = { .kind = CE_SINK_ISOLATE, .out = &isolated };
++	struct ce_sink sink = {
++		.kind = CE_SINK_ISOLATE, .out = &isolated,
++		.limits = cache_ext_scan_limits(sc),
++	};
+ 	struct cache_ext_l1_call call = {
+ 		.lruvec = lruvec, .memcg = lruvec_memcg(lruvec), .sink = &sink,
+ 	};
+@@ -673,7 +713,7 @@
+ 		if (folios < batch)
+ 			stats->count[CACHE_EXT_RECLAIM_short_return_calls]++;
+ 
+-		reclaimed += reclaim_pages_with_stats(&isolated, stats, sc, &rstat);
++		reclaimed += cache_ext_reclaim_lruvec(lruvec, &isolated, stats, sc, &rstat);
+ 		request -= batch;
+ 	}
+ 	/* Managed folios are file folios: every taken page is a file page. */
+@@ -689,69 +729,80 @@
+  * scanned or @goal reclaimed. Runs with or without a published policy
+  * (between unpublish and the end of the drain, too).
+  *
+- * As isolate_lru_folios() does: folios above @reclaim_idx are set aside and
+- * not counted; folios the sink refuses count as scanned. Both go back to the
+- * hot end of their list before lru_lock is dropped, so the next batch moves
+- * past them instead of rescanning them, and nr_pages never changes for them.
++ * A visit costs lock time even if the zone/CMA filter rejects the folio.
++ * Limit visits per lock hold separately from chargeable scans. Snapshot
++ * per-list visit budgets on the first pass so even an all-skipped list
++ * terminates under concurrent insertions. L1 only admits order-0 folios.
++ * Keep no list cursor or unreferenced pointer across an unlock.
+  */
+ unsigned long cache_ext_lruvec_fallback(struct lruvec *lruvec, unsigned long nr_to_scan,
+-					unsigned long goal, int reclaim_idx,
+-					struct scan_control *sc)
++					unsigned long goal, struct scan_control *sc,
++					unsigned long *nr_scanned)
+ {
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+ 	struct cache_ext_reclaim_stats stats = {};
+ 	unsigned long scanned = 0, reclaimed = 0;
++	unsigned long left[CE_NR_LISTS];
++	bool first = true;
+ 	LIST_HEAD(isolated);
+-	struct ce_sink sink = { .kind = CE_SINK_ISOLATE, .out = &isolated };
++	struct ce_sink sink = {
++		.kind = CE_SINK_ISOLATE, .out = &isolated,
++		.limits = cache_ext_scan_limits(sc),
++	};
+ 
+ 	while (scanned < nr_to_scan && reclaimed < goal) {
+ 		unsigned long batch = min_t(unsigned long, nr_to_scan - scanned,
+ 					    SWAP_CLUSTER_MAX);
+ 		unsigned long total = 0, done = 0, taken = sink.nr_taken;
+ 		struct reclaim_stat rstat = {};
+-		unsigned int id;
++		unsigned int id, visited = 0;
+ 
+ 		spin_lock_irq(&lruvec->lru_lock);
+-		for (id = 1; id < CE_NR_LISTS; id++)
+-			total += lruvec->ce.nr_pages[id];
+-		for (id = 1; id < CE_NR_LISTS && total && done < batch; id++) {
+-			unsigned long want = DIV_ROUND_UP(batch * lruvec->ce.nr_pages[id],
+-							  total);
+-			struct folio *folio, *prev;
++		for (id = 1; id < CE_NR_LISTS; id++) {
++			unsigned long n = lruvec->ce.nr_pages[id];
++
++			left[id] = first ? n : min(left[id], n);
++			total += left[id];
++		}
++		first = false;
++		for (id = 1; id < CE_NR_LISTS && total && done < batch &&
++		     visited < SWAP_CLUSTER_MAX; id++) {
++			struct list_head *head = &lruvec->ce.lists[id];
++			unsigned long want = DIV_ROUND_UP(batch * left[id], total);
+ 			LIST_HEAD(aside);
+ 
+-			list_for_each_entry_safe_reverse(folio, prev, &lruvec->ce.lists[id], lru) {
+-				if (!want || done >= batch)
+-					break;
+-				if ((int)folio_zonenum(folio) > reclaim_idx) {
+-					list_move(&folio->lru, &aside);	/* not counted */
+-					continue;
++			while (want && left[id] && done < batch &&
++			       visited < SWAP_CLUSTER_MAX && !list_empty(head)) {
++				struct folio *folio = lru_to_folio(head);
++
++				visited++;
++				left[id]--;
++				if (!ce_skip_zone(&sink.limits, folio)) {
++					want--;
++					done++;
++					if (!ce_skip_mapped(&sink.limits, folio) &&
++					    ce_sink_take(&sink, lruvec, folio))
++						continue;
+ 				}
+-				want--;
+-				done++;
+-				if (!ce_sink_take(&sink, lruvec, folio))
+-					list_move(&folio->lru, &aside);
++				/* Preserve membership and retry from the next cold folio. */
++				list_move(&folio->lru, &aside);
+ 			}
+-			/* Still linked on list id as far as nr_pages and the zone sizes go. */
+-			list_splice(&aside, &lruvec->ce.lists[id]);
++			list_splice(&aside, head);
+ 		}
+ 		spin_unlock_irq(&lruvec->lru_lock);
+-		if (!done)
+-			break;			/* no managed folios left */
++		if (!visited)
++			break;
+ 		scanned += done;
+ 		taken = sink.nr_taken - taken;
+-		reclaimed += reclaim_pages_with_stats(&isolated, &stats, sc, &rstat);
+-		/*
+-		 * Per batch, as shrink_inactive_list() does per call of at most
+-		 * SWAP_CLUSTER_MAX: wake the flushers when every page this batch
+-		 * took was dirty and not queued for I/O, and add the batch to sc->nr
+-		 * for shrink_node()'s writeback throttling.
+-		 */
+-		if (taken)
++		if (taken) {
++			reclaimed += cache_ext_reclaim_lruvec(lruvec, &isolated, &stats,
++							       sc, &rstat);
+ 			cache_ext_reclaim_feedback(lruvec, sc, taken, taken, &rstat);
++		}
+ 		cond_resched();
+ 	}
+ 
++	*nr_scanned = scanned;
+ 	if (scanned && memcg) {
+ 		atomic64_add(scanned, &memcg->cache_ext_reclaim_stats[
+ 				 CACHE_EXT_RECLAIM_forced_scanned]);
+@@ -785,6 +836,8 @@
+ 					 lruvec->ce.nr_pages[id]))
+ 				ret = -EBUSY;
+ 		}
++		if (WARN_ON_ONCE(ce_managed_through(&lruvec->ce, MAX_NR_ZONES - 1)))
++			ret = -EBUSY;
+ 		if (!ret) {
+ 			lruvec->ce.enabled = false;
+ 			lruvec->ce.epoch = (u8)generation;
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -809,7 +809,20 @@
+ struct scan_control;
+ struct reclaim_stat;
+ struct cache_ext_reclaim_stats;
+-unsigned long reclaim_pages_with_stats(struct list_head *folio_list,
++/* scan_control is private to vmscan.c. Snapshot once per L1 invocation. */
++struct ce_scan_limits {
++	s8 reclaim_idx;
++	bool may_unmap;
++#ifdef CONFIG_CMA
++	struct scan_control *sc;
++#endif
++};
++struct ce_scan_limits cache_ext_scan_limits(struct scan_control *sc);
++#ifdef CONFIG_CMA
++bool cache_ext_skip_cma(struct folio *folio, struct scan_control *sc);
++#endif
++unsigned long cache_ext_reclaim_lruvec(struct lruvec *lruvec,
++				       struct list_head *isolated,
+ 				       struct cache_ext_reclaim_stats *stats,
+ 				       struct scan_control *sc,
+ 				       struct reclaim_stat *stat);
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2494,6 +2494,24 @@
+ }
+ #endif
+ 
++struct ce_scan_limits cache_ext_scan_limits(struct scan_control* sc)
++{
++  return (struct ce_scan_limits) {
++      .reclaim_idx = sc->reclaim_idx,
++      .may_unmap = sc->may_unmap,
++#ifdef CONFIG_CMA
++      .sc = sc,
++#endif
++  };
++}
++
++#ifdef CONFIG_CMA
++bool cache_ext_skip_cma(struct folio* folio, struct scan_control* sc)
++{
++  return skip_cma(folio, sc);
++}
++#endif
++
+ /*
+  * Isolating page from the lruvec to fill in @dst list by nr_to_scan times.
+  *
+@@ -3075,8 +3093,28 @@
+   return nr_reclaimed;
+ }
+ 
+-/* Also called by the cache_ext lruvec backend (mm/cache_ext_lruvec.c). */
+-unsigned long reclaim_pages_with_stats(struct list_head* folio_list,
++/* L1 takes inactive file folios from just this lruvec. The generic
++ * partitioner consumes the tail and prepends each folio, preserving order
++ * on a single node. Pass that same list directly to the common reclaim code.
++ */
++unsigned long cache_ext_reclaim_lruvec(struct lruvec* lruvec,
++                                        struct list_head* isolated,
++                                        struct cache_ext_reclaim_stats* stats,
++                                        struct scan_control* sc,
++                                        struct reclaim_stat* stat)
++{
++  unsigned int flags;
++  unsigned long reclaimed;
++
++  if (list_empty(isolated))
++    return 0;
++  flags = memalloc_noreclaim_save();
++  reclaimed = reclaim_folio_list(isolated, lruvec_pgdat(lruvec), stats, sc, stat);
++  memalloc_noreclaim_restore(flags);
++  return reclaimed;
++}
++
++static unsigned long reclaim_pages_with_stats(struct list_head* folio_list,
+                                        struct cache_ext_reclaim_stats* stats,
+                                        struct scan_control* sc,
+                                        struct reclaim_stat* stat)
+@@ -6997,6 +7035,34 @@
+ MODULE_PARM_DESC(cache_ext_budget_mode,
+                  "cache_ext inactive-file budget: 0 legacy, 1 deduct, 2 deduct with batch floor");
+ 
++/* The policy already consumed its mode-dependent share. Split only the
++ * remaining scan credits, using the same zone range for both counts.
++ */
++static unsigned long cache_ext_l1_fallback_budget(struct lruvec* lruvec,
++                                                   struct scan_control* sc,
++                                                   unsigned long* budget,
++                                                   unsigned long goal)
++{
++  unsigned long managed = ce_managed_through(&lruvec->ce, sc->reclaim_idx);
++  unsigned long total, share, reclaimed, scanned;
++
++  if (!managed)
++    return 0;
++  total = lruvec_lru_size(lruvec, LRU_INACTIVE_FILE, sc->reclaim_idx);
++  if (!total)
++    return 0;
++  share = mult_frac(*budget, min(managed, total), total);
++  if (!share)
++    return 0;
++
++  reclaimed = cache_ext_lruvec_fallback(lruvec, share, goal, sc, &scanned);
++  /* Refund unspent credits only while short. A scanned folio that
++   * shrink_folio_list kept still consumed its scan credit.
++   */
++  *budget -= reclaimed < goal ? min(scanned, share) : share;
++  return reclaimed;
++}
++
+ static void shrink_lruvec(struct lruvec* lruvec, struct scan_control* sc)
+ {
+   unsigned long nr[NR_LRU_LISTS];
+@@ -7101,22 +7167,10 @@
+    * of the inactive-file budget (plan §3.8.1). Outside the block above: it
+    * must also run when no policy is published (detach drain in progress).
+    */
+-  {
+-    unsigned long managed = cache_ext_lruvec_managed(&lruvec->ce);
+-
+-    if (managed && nr[LRU_INACTIVE_FILE] && nr_reclaimed < nr_to_reclaim)
+-    {
+-      unsigned long total = lruvec_lru_size(lruvec, LRU_INACTIVE_FILE,
+-                                            sc->reclaim_idx);
+-      unsigned long share = mult_frac(nr[LRU_INACTIVE_FILE],
+-                                      min(managed, total), max(total, 1UL));
+-
+-      nr[LRU_INACTIVE_FILE] -= share;
+-      nr_reclaimed += cache_ext_lruvec_fallback(lruvec, share,
+-                                                nr_to_reclaim - nr_reclaimed,
+-                                                sc->reclaim_idx, sc);
+-    }
+-  }
++  if (nr[LRU_INACTIVE_FILE] && nr_reclaimed < remaining_to_reclaim)
++    nr_reclaimed += cache_ext_l1_fallback_budget(lruvec, sc,
++                                                 &nr[LRU_INACTIVE_FILE],
++                                                 remaining_to_reclaim - nr_reclaimed);
+   /***********************************************************************/
+ 
+   while (nr[LRU_INACTIVE_ANON] || nr[LRU_ACTIVE_FILE] ||

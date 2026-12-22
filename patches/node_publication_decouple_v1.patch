@@ -1,0 +1,114 @@
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -144,7 +144,7 @@
+ #define CACHE_EXT_NODE_EVER_ADMITTED BIT(4)
+ /* Migration owns the binding; ordinary pins and list callbacks must wait. */
+ #define CACHE_EXT_NODE_MIGRATING BIT(5)
+-/* Folios added after detach closes publication survive the teardown sweep. */
++/* Unadmitted folios published during close->sweep survive that sweep only. */
+ #define CACHE_EXT_NODE_DETACH_PRESERVE BIT(6)
+ 
+ static inline bool cache_ext_list_node_migrating(struct cache_ext_list_node* node)
+@@ -304,6 +304,11 @@
+ 
+   struct list_head all_nodes;
+   spinlock_t all_nodes_lock;
++  /* Protected ONLY by all_nodes_lock. True during detach close->sweep,
++   * not throughout closing. Nested order: lock -> all_nodes_lock.
++   * Publishers never acquire lock while holding all_nodes_lock.
++   */
++  bool preserve_new_nodes;
+   atomic64_t nr_nodes;
+   /* Nonzero, boot-unique attachment identity; guarded by lock. */
+   u64 generation;
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -359,27 +359,25 @@
+ 
+ 	registry = cache_ext_ds_registry_from_folio(folio);
+ 
+-	/* Serialize publication with teardown. If detach has closed the current
+-	 * policy, retain this new folio node for later page-cache lifecycle events
+-	 * instead of letting the teardown sweep mistake it for an old node.
+-	 */
+-	write_lock_irqsave(&registry->lock, flags);
+-	if (registry->closing)
+-		atomic_or(CACHE_EXT_NODE_DETACH_PRESERVE, &node->state);
+-	spin_lock(&registry->all_nodes_lock);
++	/* Publication is a lifecycle operation, not a policy-list operation.
++	 * Close and sweep serialize with this same lock. The caller holds the
++	 * folio lock, excluding deletion/migration of this folio; teardown uses
++	 * all_nodes_lock before inspecting or clearing its binding.
++	 */
++	spin_lock_irqsave(&registry->all_nodes_lock, flags);
+ 	existing = READ_ONCE(folio->cache_ext_node);
+ 	if (existing) {
+-		spin_unlock(&registry->all_nodes_lock);
+-		write_unlock_irqrestore(&registry->lock, flags);
++		spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
+ 		cache_ext_list_node_free(node);
+ 		return;
+ 	}
+ 
++	if (registry->preserve_new_nodes)
++		atomic_or(CACHE_EXT_NODE_DETACH_PRESERVE, &node->state);
+ 	list_add_tail(&node->all_node, &registry->all_nodes);
+ 	atomic64_inc(&registry->nr_nodes);
+-	WRITE_ONCE(folio->cache_ext_node, node);
+-	spin_unlock(&registry->all_nodes_lock);
+-	write_unlock_irqrestore(&registry->lock, flags);
++	smp_store_release(&folio->cache_ext_node, node);
++	spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
+ }
+ 
+ /*
+--- a/mm/cache_ext_ds.c
++++ b/mm/cache_ext_ds.c
+@@ -1585,6 +1585,7 @@
+   registry->nr_entries = 0;
+   INIT_LIST_HEAD(&registry->all_nodes);
+   spin_lock_init(&registry->all_nodes_lock);
++  registry->preserve_new_nodes = false;
+   atomic64_set(&registry->nr_nodes, 0);
+   registry->generation = 0;
+   registry->closing = false;
+@@ -1628,8 +1629,11 @@
+   unsigned long flags;
+ 
+   write_lock_irqsave(&registry->lock, flags);
++  spin_lock(&registry->all_nodes_lock);
+   registry->closing = true;
+   WRITE_ONCE(registry->generation, 0);
++  registry->preserve_new_nodes = true;
++  spin_unlock(&registry->all_nodes_lock);
+   write_unlock_irqrestore(&registry->lock, flags);
+ }
+ 
+@@ -1761,10 +1765,13 @@
+   {
+     struct folio* folio = READ_ONCE(node->folio);
+ 
+-    /* New page-cache entries created after detach closed the registry have
+-     * no policy membership. Keep their base node alive across this sweep.
++    /* Preserve only base nodes, never an old in-flight legacy admission.
++     * Legacy list_add can still finish after close while SRCU drains; its
++     * EVER_ADMITTED bit means the retiring instance must clean this node.
+      */
+-    if (atomic_read(&node->state) & CACHE_EXT_NODE_DETACH_PRESERVE) {
++    if ((atomic_read(&node->state) & CACHE_EXT_NODE_DETACH_PRESERVE) &&
++        !(atomic_read(&node->state) & CACHE_EXT_NODE_EVER_ADMITTED) &&
++        !READ_ONCE(node->ready_generation)) {
+       atomic_andnot(CACHE_EXT_NODE_DETACH_PRESERVE, &node->state);
+       continue;
+     }
+@@ -1778,6 +1785,10 @@
+     atomic64_dec(&registry->nr_nodes);
+     cache_ext_list_node_free(node);
+   }
++  /* Late publishers need no exemption: this sweep has already finished.
++   * Do not let a preserve bit leak into a later attachment's teardown.
++   */
++  registry->preserve_new_nodes = false;
+   spin_unlock(&registry->all_nodes_lock);
+ 
+   write_unlock_irqrestore(&registry->lock, flags);

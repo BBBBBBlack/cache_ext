@@ -20,7 +20,6 @@
 
 #define REGISTRY_MAP_PATH "/sys/fs/bpf/dispatcher_registry"
 
-
 /**
  * ******************************************传参处理*******************************************
  */
@@ -612,8 +611,10 @@ int main(int argc, char** argv)
     goto cleanup;
   }
 
+  // 探测自然迁移是否真的开始了 —— 每 100ms 读一次新策略 BPF 程序 BSS 段里的 call_count 计数器，增长说明新策略挂上了
   wait_for_natural_migration(&new_policy, 5000);
 
+  // 触发 Dispatcher 的 trigger_pull 程序，主动把旧策略的页迁移到新策略
   if (drain_old_policy(fds.fd_trigger_pull) < 0)
   {
     fprintf(stderr, "Failed while draining old policy.\n");

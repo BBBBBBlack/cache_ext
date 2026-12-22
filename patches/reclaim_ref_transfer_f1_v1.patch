@@ -1,0 +1,116 @@
+--- a/include/linux/cache_ext.h
++++ b/include/linux/cache_ext.h
+@@ -279,6 +279,14 @@
+ void cache_ext_list_node_free_removed(struct cache_ext_list_node* node);
+ bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node);
+ void cache_ext_list_node_unpin(struct cache_ext_list_node* node);
++/* Kernel reclaim only: consume exactly one successful try_pin after validating
++ * the node/folio pair and successfully removing that folio from the native LRU.
++ * Transfer its folio reference to reclaim; release ONLY the node pin, including
++ * final removed-node arbitration. Non-NULL node required; no node access after
++ * this call. Isolation failure must use ordinary unpin. Not a BPF kfunc and
++ * not an interface for releasing migration's node-only reservation.
++ */
++void cache_ext_list_node_unpin_for_reclaim(struct cache_ext_list_node* node);
+ 
+ /* Stack-only transaction. The reservation pins the NODE, not the source
+  * folio: an extra folio reference would make native migration fail its
+--- a/mm/cache_ext_ds.c
++++ b/mm/cache_ext_ds.c
+@@ -136,18 +136,33 @@
+   return true;
+ }
+ 
+-void cache_ext_list_node_unpin(struct cache_ext_list_node* node)
+-{
+-  if (!node)
+-    return;
+-
+-  if (node->folio)
+-    folio_put(node->folio);
+-
++/* Common final-pin arbitration. Callers must not touch node after this. */
++static __always_inline void cache_ext_list_node_put_pin(struct cache_ext_list_node* node)
++{
+   if (atomic_dec_and_test(&node->pin_count) &&
+       cache_ext_list_node_removed(node) &&
+       cache_ext_list_node_try_mark_freed(node))
+     kfree_rcu(node, rcu);
++}
++
++void cache_ext_list_node_unpin(struct cache_ext_list_node* node)
++{
++  if (!node)
++    return;
++
++  if (node->folio)
++    folio_put(node->folio);
++
++  cache_ext_list_node_put_pin(node);
++}
++
++void cache_ext_list_node_unpin_for_reclaim(struct cache_ext_list_node* node)
++{
++  /* The successful isolator now owns the try_pin folio reference. Dropping
++   * it here would leave reclaim without its isolation reference. Migration
++   * could not rebind node->folio while this candidate pin was outstanding.
++   */
++  cache_ext_list_node_put_pin(node);
+ }
+ 
+ /* Exported native migration helpers also have callers outside
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -6720,7 +6720,12 @@
+  * cache_ext *************************************************************
+  *****************************************************************************/
+ 
+-static bool cache_ext_isolate_folio(struct folio* folio)
++/* Caller owns an ordinary candidate pin: its folio reference keeps this folio
++ * alive and its node pin excludes migration rebinding through isolation.
++ * Success transfers that existing reference to the native reclaim list;
++ * failure leaves it with the caller for a full node_unpin().
++ */
++static bool cache_ext_isolate_pinned_folio(struct folio* folio)
+ {
+   struct lruvec* lruvec;
+   enum lru_list lru;
+@@ -6731,18 +6736,10 @@
+     return false;
+   }
+ 
+-  /* raced with release_pages() */
+-  if (!folio_try_get(folio))
+-  {
+-    pr_debug("cache_ext: Failed to isolate because try_get failed\n");
+-    return false;
+-  }
+-
+   /* raced with another isolation */
+   if (!folio_test_clear_lru(folio))
+   {
+     pr_debug("cache_ext: Failed to isolate because clear_lru failed\n");
+-    folio_put(folio);
+     return false;
+   }
+ 
+@@ -6850,13 +6847,17 @@
+       }
+       nr_pages = folio_nr_pages(trusted_folio_ptr);
+       stats->count[CACHE_EXT_RECLAIM_returned_pages] += nr_pages;
+-      if (!cache_ext_isolate_folio(trusted_folio_ptr))
++      if (!cache_ext_isolate_pinned_folio(trusted_folio_ptr))
+       {
+         pr_debug("cache_ext: Failed to isolate folio: %p\n", trusted_folio_ptr);
+         cache_ext_list_node_unpin(pinned_node);
+         continue;
+       }
+-      cache_ext_list_node_unpin(pinned_node);
++      /* PG_lru ownership and LRU removal succeeded. Hand the candidate's
++       * existing folio ref to reclaim; return only its node pin. All pins,
++       * including duplicate/failed candidates, are drained before shrink.
++       */
++      cache_ext_list_node_unpin_for_reclaim(pinned_node);
+       batch_taken_pages += nr_pages;
+       if (folio_is_file_lru(trusted_folio_ptr))
+         batch_file_taken_pages += nr_pages;

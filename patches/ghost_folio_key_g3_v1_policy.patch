@@ -1,0 +1,101 @@
+--- a/policies/cache_ext_lib.bpf.h
++++ b/policies/cache_ext_lib.bpf.h
+@@ -127,6 +127,9 @@
+  * record: 0 on success; consume: 1 hit, 0 miss, negative error.
+  */
+ int bpf_cache_ext_ghost_fifo_init(struct mem_cgroup* memcg, u32 capacity) __ksym;
++int bpf_cache_ext_ghost_fifo_consume_folio(struct folio* folio, u64 generation) __ksym;
++int bpf_cache_ext_ghost_fifo_record_ctx(struct cache_ext_evicted_ctx* ctx,
++                                     u32 index, u64 generation) __ksym;
+ int bpf_cache_ext_ghost_fifo_record(struct folio* folio, u64 generation,
+                                   u64 key0, u64 key1) __ksym;
+ int bpf_cache_ext_ghost_fifo_consume(struct folio* folio, u64 generation,
+--- a/policies/cache_ext_s3fifo.bpf.c
++++ b/policies/cache_ext_s3fifo.bpf.c
+@@ -26,6 +26,16 @@
+ #endif
+ const volatile __u32 ghost_fifo_backend = S3FIFO_GHOST_FIFO;
+ const volatile __u32 ghost_capacity = 4000000;
++
++/* Compile-time selection: no per-operation mode branch in the BPF program. */
++#ifndef S3FIFO_GHOST_FOLIO_KEY
++#define S3FIFO_GHOST_FOLIO_KEY S3FIFO_GHOST_FIFO
++#endif
++#if (S3FIFO_GHOST_FOLIO_KEY != 0 && S3FIFO_GHOST_FOLIO_KEY != 1) || \
++    (S3FIFO_GHOST_FOLIO_KEY && !S3FIFO_GHOST_FIFO)
++#error "folio key requires the kernel FIFO ghost backend"
++#endif
++const volatile __u32 ghost_folio_key = S3FIFO_GHOST_FOLIO_KEY;
+ 
+ #define ENOENT 2 /* include/uapi/asm-generic/errno-base.h */
+ #define EEXIST 17
+@@ -92,6 +102,9 @@
+  */
+ static inline bool folio_in_ghost(struct folio* folio)
+ {
++#if S3FIFO_GHOST_FOLIO_KEY
++  return bpf_cache_ext_ghost_fifo_consume_folio(folio, policy_generation) == 1;
++#else
+   struct ghost_entry key = {
+       .offset = folio->index,
+   };
+@@ -108,6 +121,7 @@
+ #else
+   key.address_space = (u64)folio->mapping->host;
+   return bpf_map_delete_elem(&ghost_map, &key) == 0;
++#endif
+ #endif
+ }
+ 
+@@ -388,6 +402,10 @@
+      * A missing mapping cannot provide a ghost key, but must not suppress
+      * accounting for an already admitted node.
+      */
++#if S3FIFO_GHOST_FOLIO_KEY
++    /* Failure skips only ghost history; queue accounting still runs below. */
++    bpf_cache_ext_ghost_fifo_record_ctx(ectx, i, policy_generation);
++#else
+     if (folio->mapping && folio->mapping->host)
+     {
+ #if !S3FIFO_GHOST_FIFO
+@@ -410,6 +428,7 @@
+ #endif
+     }
+ 
++#endif
+     bool in_main = (bool)node->metadata[1];
+     /* Only this attachment's fully initialized nodes debit its counters. */
+     if (in_main)
+--- a/policies/cache_ext_s3fifo.c
++++ b/policies/cache_ext_s3fifo.c
+@@ -195,6 +195,8 @@
+ 	}
+ 
+ 	fprintf(stderr, "Cgroup size: %lu bytes\n", args.cgroup_size);
++	fprintf(stderr, "S3FIFO ghost_key=%s\n",
++	        skel->rodata->ghost_folio_key ? "folio_g3" : "scalar");
+ 	fprintf(stderr, "S3FIFO ghost_backend=%s capacity=%lu (effective records)\n",
+ 	        skel->rodata->ghost_fifo_backend ? "kernel_fifo" : "bpf_lru_hash",
+ 	        s3fifo_ghost_map_entries);
+--- a/policies/Makefile
++++ b/policies/Makefile
+@@ -35,6 +35,19 @@
+ $(error S3FIFO_GHOST_BACKEND must be fifo or lru)
+ endif
+ cache_ext_s3fifo.bpf.o: override CFLAGS += $(S3FIFO_GHOST_DEFINE)
++# Select legacy scalar keys for a same-kernel G3 control without a hot branch.
++S3FIFO_GHOST_KEY ?= folio
++ifeq ($(S3FIFO_GHOST_KEY),folio)
++ifeq ($(S3FIFO_GHOST_BACKEND),fifo)
++cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_GHOST_FOLIO_KEY=1
++else
++cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_GHOST_FOLIO_KEY=0
++endif
++else ifeq ($(S3FIFO_GHOST_KEY),scalar)
++cache_ext_s3fifo.bpf.o: override CFLAGS += -DS3FIFO_GHOST_FOLIO_KEY=0
++else
++$(error S3FIFO_GHOST_KEY must be folio or scalar)
++endif
+ cache_ext_s3fifo.bpf.o: cache_ext_lib.bpf.h FORCE_S3FIFO
+ .PHONY: FORCE_S3FIFO
+ FORCE_S3FIFO:

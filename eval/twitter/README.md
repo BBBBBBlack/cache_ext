@@ -1,20 +1,127 @@
 # Twitter traces benchmark
 
-This script benchmarks Twitter traces performance with LevelDB using 5 different
-policies:
+## LevelDB on L1s1 and L1s1nf
 
-- Baseline
-- Baseline MGLRU
-- cache_ext LHD
-- cache_ext S3-FIFO
-- cache_ext LFU
+For a new Git clone, follow [TRANSFER.md](../../TRANSFER.md) first.
+The batch defaults to **one ABBA cycle per cluster** with shortfall mode 1
+throughout. A runs native Linux without an attached policy. B runs
+`s3fifo_lruvec_cap` with the C1 shadow. The five selected clusters
+(`17,18,20,24,25`) give 20 runs if all fit the memory limit.
+Each run uses 2 My-YCSB workers, a 45 s warmup and a 1800 s measurement limit.
 
-It corresponds to Figure 7 in the paper.
+Preview checks policy artifacts, WSS rows and bench YAML paths. Execution
+also checks the running kernel against archived symbols and requires root,
+MGLRU off, budget mode 1 and a built My-YCSB. For a short test run:
 
-Outputs, where CLUSTER is one of (17 18 24 34 52):
+```bash
+bash eval/twitter/a_total_single_policy_compare.sh clusters=17 runtime=120 warmup=30
+bash eval/twitter/a_total_single_policy_compare.sh clusters=17 runtime=120 warmup=30 --execute
+```
 
-- `results/twitter_traces_${CLUSTER}_results.json` (for baseline and cache_ext)
-- `results/twitter_traces_${CLUSTER}_results_mglru.json` (for MGLRU)
+Run alone. The benchmark drops the host page cache, disables swap, adjusts SMT
+and changes global VM settings. The batch restores the initial shortfall mode
+and, on L1s1, the backend on normal exit and handled failures. Other settings
+are outside that restoration. On L1s1nf the backend parameter does not exist.
+The plan and result config use 1 to denote lruvec. The archived raw kernel
+snapshots preserve the actual fields returned by the verifier.
+
+| Arm | L1s1 mode | L1s1nf mode | Build variant |
+|---|---|---|---|
+| `base` | 1 | 1 | no loader |
+| `fifo_lruvec_cap` | 1 | 1 | `fifo` |
+| `s3fifo_lruvec_cap` | 1 | 1 | `s3fifo_shadow_l1` |
+| `s3fifo_lruvec_cap_idorder` | 1 | 1 | `s3fifo_shadow_l1_idorder` |
+| `fifo_lruvec`, `s3fifo_lruvec` | 0 | 1 | FIFO or S3FIFO |
+| `fifo_lruvec_retry`, `s3fifo_lruvec_retry` | 2 | 2 | FIFO or S3FIFO |
+| `fifo_node`, `s3fifo_node`, `s3fifo_c1_node` | 0 | unavailable | node controls |
+
+Mode 0 uses the original fallback. Mode 1 caps forced reclaim at the
+shortfall. Mode 2 retries the policy before the capped walk. To compare FIFO
+with native Linux, use `arms=base,fifo_lruvec_cap`. Setting `arms=` replaces
+the entire default selection.
+
+- The batch selects the policy build and kernel helper from the running release.
+  L1s1 uses `results/analysis/lruvec_l1s1/policies_r2_w4000000` and
+  L1s1nf uses `results/analysis/lruvec_l1s1nf/policies_w4000000`.
+  The runner checks `manifest.json`, policy patches, build options and SHA-256
+  hashes of the selected loaders and BPF objects. Each variant lives under
+  `<policy_build>/<variant>/policies/`. Override with `policy_build=DIR`.
+- Each cluster runs `cycles=1` by default. One cycle runs all arms forward,
+  then in reverse. Even cycles rotate the starting order by half the arm count.
+  Two arms give ABBA, then BAAB. Each pass gets its own `repeat<N>`.
+  The alternative `repetitions=N` specifies the **total** runs per arm.
+  With odd N the final forward pass contributes to means and unpaired tests only.
+  Do not combine these two options.
+- Each run defaults to 45 seconds of warmup and 1800 seconds of measurement. `cpu=N` selects CPUs 0 through N−1 (default `nproc`).
+  `workers=N` sets `workload.nr_thread` for warmup and measurement independently
+  of CPU affinity. Each run saves its effective YAML beside the result JSON.
+  The source YAML stays unchanged. Time limits can give different
+  completed operation counts across arms. Compare per-operation metrics.
+- `cgroup_pct=50` uses half of `leveldb_kv_bytes` from
+  `/root/data/twitter/traces/twitter_wss.csv`, rounded up to MiB.
+  The runner skips sizes above `MAX_CGROUP_BYTES` (default 12 GiB).
+- `fetch=auto` fetches missing traces via rsync. A ready DB has `CURRENT` and
+  `.twitter_init_complete_with_bench_keys` and only needs the bench trace.
+  A new DB needs the init, bench and up-to-date init_complete traces.
+  Only files fetched by this batch are removed when advancing to the next
+  cluster. Use `fetch=local` for verified local inputs without network access.
+  Set `LOCAL_TRACES_DIR` or `WSS_CSV` in the environment to override paths.
+- `test_memory=true memory_poll=auto perf_mode=none` collects snapshots by
+  default. See the monitoring options below.
+- The batch creates `results/twitter/<kernel>_<UTC>/cluster<N>/<arm>/repeat<N>/no_perf/`
+  (or `perf/`). Use `results_dir=NEW_DIR` to override the batch root.
+  Each arm has a separate JSON result, console log, command and kernel identity
+  before and after execution. Policy arms also save the loader hash.
+  The runner stops on failure and refuses to overwrite a batch directory.
+
+## Whole-stage monitoring and multi-arm analysis
+
+`plan.tsv` records the ordered matrix before execution. Each arm saves its
+cycle, pass, direction and position alongside the kernel and loader details.
+The batch defaults to `host_snapshots=auto`, which follows `test_memory=true`.
+The standalone single-policy script needs explicit `host_snapshots=true`.
+Use `host_snapshots=false` to keep only My-YCSB snapshots, or
+`test_memory=false` to run without either collector. The latter reports
+My-YCSB throughput and available per-operation latencies only.
+
+The parent process watches the flushed My-YCSB JSONL every 50 ms. It uses
+the blocks host collector at Trace begin, approximately every second throughout
+Trace, and at Trace end. It excludes DB preparation and warmup. Each
+`*.jsonl.host.jsonl` also records the marker timestamps and visible kswapd
+CPU ticks. Host endpoints follow the markers with a small delay.
+The analyzer records both delays and the maximum gap, flags gaps over 2 s
+and rejects endpoint delays of 1 s or more. The host CPU estimate outside
+the target cgroup includes unrelated work and the collector itself.
+kswapd CPU is reported separately only if the same threads are visible at
+both endpoints. Host vmstat covers all tasks and cgroups. Device latency is
+the diskstats change in read/write milliseconds per completed device request,
+converted to µs. It includes other tasks using that device.
+
+The batch automatically writes `analysis/README.md` and five tables.
+To regenerate them offline, set BATCH to the printed batch directory.
+
+```bash
+python3 -B scripts/analyze_twitter_l1_ab.py "$BATCH"
+python3 -B scripts/analyze_twitter_l1_ab.py "$BATCH" --device 253:1 --disk nvme0c0n1 --output "$BATCH/physical"
+```
+
+- `per_run.csv` uses one complete Trace per row. Cgroup CPU, IO, file
+  refaults and forced reclaim use end minus begin divided by actual completed
+  operations. Bytes and CPU µs are per op. IO counts and page counts use
+  1,000 ops (kop). Mean latency weights operation types by their counts.
+  P99s are specific to each operation type. Missing counters stay blank.
+- `host_disks.csv` separates block layers. The default IO device is the
+  DB filesystem major:minor (legacy default 253:1). Override cgroup IO with
+  `--device` and host diskstats with `--disk`. Check device names locally.
+- `means.csv` averages individual runs equally. `contrasts.csv` compares all
+  arm pairs within each cluster, with absolute changes, percentage changes
+  where the reference is nonzero and two-sided Mann–Whitney p-values for
+  at least two observations per arm. P-values are exploratory and unadjusted
+  for multiple comparisons. One cycle cannot establish significance at 5%.
+- `cycles.csv` compares the forward/reverse mean of each arm within a
+  complete cycle. For at least two complete cycles, `contrasts.csv` includes
+  the two-sided paired sign test, dropping ties. Even three unanimous
+  cycles give p = 0.25. Use more cycles for stronger paired evidence.
 
 ## Single-policy monitoring comparison
 
@@ -37,52 +144,15 @@ not synchronization to the actual measurement start. The benchmark snapshots
 below instead use actual workload-stage boundaries.
 
 ```bash
-./eval/twitter/a_single_policy_compare.sh 34 s3fifo 3G \
+./eval/twitter/a_single_policy_compare.sh 17 s3fifo 770M \
     perf_mode=record test_memory=true runtime=3600 warmup=45
 ```
 
 JSON and monitoring filenames include the mode. For example, the result is
-`twitter_spc_s3fifo_cluster34_3G_record.json`. The unsuffixed JSON remains a
+`twitter_spc_s3fifo_cluster17_770M_record.json`. The unsuffixed JSON remains a
 copy of the latest successful run for existing callers. Result configs record
 the selected mode and memory-monitor settings. `results_dir=<path>` changes
 the output directory for the JSON and all monitor logs.
-
-`a_total_single_policy_compare2.sh` runs baseline and the selected policy for
-every mode, keeping other arguments the same. Edit `CLUSTERS` and `POLICIES`
-near its start; the defaults are cluster34 and S3FIFO. Environment variables
-control the experiment:
-
-```bash
-PERF_MODES="none record tracepoint both" REPETITIONS=2 \
-    CGROUP_SIZE=3G RUNTIME=3600 WARMUP=45 \
-    TEST_MEMORY=true MEMORY_INTERVAL=5 READAHEAD_KB=128 \
-    ./eval/twitter/a_total_single_policy_compare2.sh
-```
-
-`PERF_MODES` controls the order and can select a subset, such as
-`PERF_MODES="none tracepoint"`. Defaults are one repetition, 3G, 3600-second
-runtime, 45-second warmup, memory sampling enabled every five seconds, and
-`READAHEAD_KB=default` (leave the device setting unchanged). Set an explicit
-KB value to hold readahead fixed; `0` disables device readahead. The default
-`TRACE_NR_OP_MODE=ignore-nr-op` retains time-limited execution. A different
-mode does not guarantee an identical trace-operation range at fixed runtime.
-
-Results are saved directly under `results/`, with subdirectories
-`cluster34/s3fifo/repeat1/none`, `record`, `tracepoint` and `both`. There is no
-timestamped batch directory. Each mode directory contains the exact command,
-complete console log, JSON and enabled monitoring logs. `REPETITIONS` defaults
-to `1`; larger values add `repeat2`, `repeat3`, and so on.
-`RESULTS_DIR` can override the output root. Existing mode/repetition
-directories are rejected to prevent overwriting. Any benchmark failure stops
-the remaining matrix. Run this matrix without concurrent fio/YCSB/kernel
-builds; it does not lock other benchmark entry points or isolate their global
-cache drops.
-
-Offline verification (does not invoke perf, workloads or kernel setup):
-
-```bash
-python3 eval/twitter/test_monitor_modes.py
-```
 
 ## Benchmark snapshots (Twitter and YCSB)
 
@@ -134,7 +204,7 @@ operation counts. Missing/reset counters stay blank. PSI uses total-time deltas.
 Snapshots still have nonzero cost; `test_memory=false` is the control.
 
 Removing custom kernel tracepoints requires rebuilding/installing the kernel
-and rebooting. See [diagnostics cleanup](../../scripts/DIAGNOSTICS_CLEANUP.md).
+and rebooting.
 
 ### Operation-count boundaries
 
@@ -186,6 +256,5 @@ Offline regeneration/tests:
 
 ```bash
 python3 scripts/leveldb_io_windows.py path/to/leveldb_io.jsonl
-python3 -m unittest discover -s scripts/tests -p 'test_leveldb_io_windows.py' -v
-python3 scripts/tests/smoke_leveldb_io.py  # small temporary DB, ~55 seconds
+python3 -B scripts/tests/test_twitter_l1s1.py -v
 ```
