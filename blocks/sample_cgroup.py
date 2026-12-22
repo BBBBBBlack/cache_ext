@@ -65,6 +65,8 @@ def read_sample(cgroup, index, kind):
     sample = {"schema_version": 2, "sample_index": index, "kind": kind,
               "unix_ns": time.time_ns(), "monotonic_ns": start,
               "values": {}, "errors": {}, "unavailable": []}
+    st = cgroup.stat()
+    sample["cgroup_identity"] = [st.st_dev, st.st_ino]
     for filename, parser in (
         ("memory.current", int), ("memory.stat", parse_stat),
         ("memory.pressure", parse_pressure),
@@ -134,8 +136,20 @@ def window_features(previous, current):
     old_values, new_values = previous["values"], current["values"]
     cpu = counter_window(old_values.get("cpu.stat"), new_values.get("cpu.stat"), CPU_COUNTERS, "cpu.stat")
     old_io, new_io = old_values.get("io.stat"), new_values.get("io.stat")
+    same_group = previous.get("cgroup_identity") == current.get("cgroup_identity")
+    if not same_group:
+        invalid.append("io.stat: cgroup identity changed")
+
+    def io_before(device):
+        # A successful empty io.stat is not a failed read. Devices appear
+        # lazily on first I/O. Never zero-fill missing fields or a failed read.
+        if (same_group and isinstance(old_io, dict) and isinstance(new_io, dict)
+                and device not in old_io):
+            return dict.fromkeys(IO_COUNTERS, 0)
+        return (old_io or {}).get(device) if same_group else None
+
     io = None if old_io is None and new_io is None else {
-        device: counter_window((old_io or {}).get(device), (new_io or {}).get(device),
+        device: counter_window(io_before(device), (new_io or {}).get(device),
                                IO_COUNTERS, "io.stat." + device)
         for device in sorted(set(old_io or {}) | set(new_io or {}))}
     extra = {}

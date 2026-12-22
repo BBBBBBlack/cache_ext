@@ -1,0 +1,36 @@
+{
+  "base": "Split v2 + G2 + G3",
+  "candidate_release": "6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1",
+  "sources": {
+    "linux/include/linux/cache_ext.h": "92b9e0325b2c8788c7ce0bf77f91d77b4a7c78c19157f1e89c07b403dd2d8d08",
+    "linux/include/linux/memcontrol.h": "9121313b0229263d47dd4bf60f7d3337e1abd1004c1f4ce4df0b739c68705c60",
+    "linux/include/linux/pagemap.h": "61e20f80198f3bc7fad768c7760f526a0869ca281e40bb04a49dd8b61c9720bd",
+    "linux/mm/memcontrol.c": "bcd0eb33970937dffcb5d607e9f722e58469923f47ecde1adbf8ea5b9faa4f7c",
+    "linux/mm/filemap.c": "5b9752ae3b05827b7cc79e72b73dc30c033e5abe68831b80a192f1f354023181",
+    "linux/mm/vmscan.c": "dc4b1010e2e7980b120f69b6939858d595e026375444cbb89a0949056acbbc1d",
+    "linux/mm/cache_ext_ds.c": "e969c92265adf5232a1801a991bcd3b0376868a636ba14313aa5ffa0c0658427",
+    "linux/.config": "52a0c162f14dd87192526f78ce4b0d7eaad07b0cf14d171bc67423c6a786269b",
+    "linux/mm/cache_ext_ghost.c": "5a9ed9b87adfc5f886a0297025800a69a6439079c9b79c1f8d1393606cd1e344",
+    "linux/mm/cache_ext_ghost_fifo_core.h": "f574de2a4ee2fe7544746419f365c4bafbad430f27e73ebf5830a7d046138e5d",
+    "policies/cache_ext_lib.bpf.h": "7ed09606f9c557d59c7bf629047b2c0f4a1318c9b456e90659b801e797b23d88",
+    "policies/cache_ext_s3fifo.bpf.c": "b1077780629110253876ab185603be034715431d1fc6821abe47d5d95350aebf",
+    "policies/cache_ext_s3fifo.c": "dd94e2b097f130981b8b90332253fff23308bf8e4e7a35d037ca4d5ae46b6778",
+    "policies/Makefile": "c8178210f4998521956e0c7501153923094feaca559fadaf681582c08d12fe1d"
+  },
+  "patch": "patches/reclaim_ref_transfer_f1_v1.patch",
+  "patch_sha256": "352920a14e66626e82b6f4eb633edb3920523e27043001cfbe70534847c71985",
+  "patch_forward_reverse_exact": "PASS",
+  "other_G3_sources_config": "unchanged",
+  "reference_glue_asan_ubsan": "PASS",
+  "lifetime_500_normal_500_transfer_races": "PASS",
+  "split_regression": "PASS",
+  "kernel_objects": "PASS",
+  "stack_frame_warning": {
+    "bytes": 1040,
+    "baseline_and_candidate_rsp_sub": "0x3e0",
+    "extra_stack": "none observed"
+  },
+  "full_kernel_link": "NOT_RUN",
+  "runtime_and_performance": "NOT_RUN",
+  "installed": false
+}

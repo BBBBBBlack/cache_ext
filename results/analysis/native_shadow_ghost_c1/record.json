@@ -1,0 +1,67 @@
+{
+  "candidate": "C1: native page-cache shadow entries as the S3FIFO ghost",
+  "base": "F1 (Split v2 + G2 + G3 + F1)",
+  "base_record": {
+    "results/analysis/reclaim_ref_transfer_f1/validation.json": "18fbaacd5295062c027308bdd7ac2ee5f264957a5e5a2524b9e10d599042c27e"
+  },
+  "candidate_release": "6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1",
+  "patches": {
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1.patch": "fcaf11e71ac190027dba95a9cf98c449f732abcee620879c7e20aa182de01c82",
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1_policy.patch": "93bdf56bc1e4cb0408e867ede84d8994b3309d7d3f3f2047e2517c405bee0b68"
+  },
+  "base_sources": {
+    "linux/include/linux/mm_types.h": "89ac99e0306a9606d0a0b7e6f7e3a5730facb36aad1880479e0c475ea2a15ad7",
+    "linux/include/linux/swap.h": "3912b4808ce3a6e79968eb2a9711bb4ae0d934f1f4a9e5ab81fb6692ad358fa1",
+    "linux/mm/workingset.c": "3c1423d5efca9379b68dd1ba4ea84e79dac0c02ef17e1d0bc53ff2b596c0b2ea",
+    "linux/mm/filemap.c": "5b9752ae3b05827b7cc79e72b73dc30c033e5abe68831b80a192f1f354023181",
+    "policies/cache_ext_lib.bpf.h": "7ed09606f9c557d59c7bf629047b2c0f4a1318c9b456e90659b801e797b23d88",
+    "policies/cache_ext_s3fifo.bpf.c": "b1077780629110253876ab185603be034715431d1fc6821abe47d5d95350aebf",
+    "policies/cache_ext_s3fifo.c": "dd94e2b097f130981b8b90332253fff23308bf8e4e7a35d037ca4d5ae46b6778",
+    "policies/Makefile": "c8178210f4998521956e0c7501153923094feaca559fadaf681582c08d12fe1d"
+  },
+  "c1_sources": {
+    "linux/include/linux/mm_types.h": "be5d433ad6e948b2cc6bc88ccb33bb94b10b8fbe40babd5b15715c3a37b920b4",
+    "linux/include/linux/swap.h": "deb255b9bf04d5b238d2883ea4284e20018ce52c98f5214efab2a197824f6757",
+    "linux/mm/workingset.c": "e2dbfdd30d083ef97532ffefeba57c834a8076a799aa226533a6d9f11c9599ac",
+    "linux/mm/filemap.c": "8f815ac4623c8351ea97628a6a11fa242ffcf7119b487cb1690207c9aa074393",
+    "policies/cache_ext_lib.bpf.h": "162453eb6766a7550201a7a23fb623e24bc2e8cb547977971f5b8d06fbdd697b",
+    "policies/cache_ext_s3fifo.bpf.c": "74b452ed4b6236684d9c59f6e71462cb46811d3188e4cf6ce5740ced184b02ce",
+    "policies/cache_ext_s3fifo.c": "ebc0e15c98a567b1080be4c1f84d1bce5a9ec5a8c418be826c47bd749af4bed6",
+    "policies/Makefile": "787ca77c54b0ae5c5d5501a216ef03793189a4994a70f21eda087d7c05819a94"
+  },
+  "identity_sources": {
+    "linux/include/linux/cache_ext.h": "92b9e0325b2c8788c7ce0bf77f91d77b4a7c78c19157f1e89c07b403dd2d8d08",
+    "linux/include/linux/memcontrol.h": "9121313b0229263d47dd4bf60f7d3337e1abd1004c1f4ce4df0b739c68705c60",
+    "linux/include/linux/pagemap.h": "61e20f80198f3bc7fad768c7760f526a0869ca281e40bb04a49dd8b61c9720bd",
+    "linux/mm/memcontrol.c": "bcd0eb33970937dffcb5d607e9f722e58469923f47ecde1adbf8ea5b9faa4f7c",
+    "linux/mm/filemap.c": "8f815ac4623c8351ea97628a6a11fa242ffcf7119b487cb1690207c9aa074393",
+    "linux/mm/vmscan.c": "dc4b1010e2e7980b120f69b6939858d595e026375444cbb89a0949056acbbc1d",
+    "linux/mm/cache_ext_ds.c": "e969c92265adf5232a1801a991bcd3b0376868a636ba14313aa5ffa0c0658427",
+    "linux/.config": "52a0c162f14dd87192526f78ce4b0d7eaad07b0cf14d171bc67423c6a786269b",
+    "linux/mm/cache_ext_ghost.c": "5a9ed9b87adfc5f886a0297025800a69a6439079c9b79c1f8d1393606cd1e344",
+    "linux/mm/cache_ext_ghost_fifo_core.h": "f574de2a4ee2fe7544746419f365c4bafbad430f27e73ebf5830a7d046138e5d",
+    "linux/include/linux/mm_types.h": "be5d433ad6e948b2cc6bc88ccb33bb94b10b8fbe40babd5b15715c3a37b920b4",
+    "linux/include/linux/swap.h": "deb255b9bf04d5b238d2883ea4284e20018ce52c98f5214efab2a197824f6757",
+    "linux/mm/workingset.c": "e2dbfdd30d083ef97532ffefeba57c834a8076a799aa226533a6d9f11c9599ac"
+  },
+  "validation": {
+    "patch_forward_reverse_exact": "PASS (local WSL copies, 2026-11-25)",
+    "kernel_objects": "PASS (full build on tashi123, 2026-11-27; no warnings in C1 files)",
+    "bpf_build_and_verifier_load": "r1 FAILED (loader compile); r2 builds PASS for shadow and audit (policies_r2_w4000000, only the pre-existing evict_main warning); on F1 the verifier rejects the shadow build at the 2nd folio_added argument, as designed; load on -c1 NOT_RUN",
+    "full_kernel_link": "PASS (BTF shows folio_added(struct folio *, u64, u32); workingset_shadow_info in System.map; one call in __filemap_add_folio)",
+    "installed": "2026-11-27T10:05:11Z, not booted",
+    "load_on_c1": "2026-11-27 first attempt INVALID: the smoke cgroup was named c1_smoke, so memcg_css_online never created cache_ext structures (only names starting with \"cache_ext\"); the unchanged F1 FIFO loader attached anyway and detach oopsed in cache_ext_ds_registry_del_all walking a zeroed all_nodes list (CR2 ffffffffffffffc0). Pre-existing reg gap, not C1. Rerun needed with a cache_ext* cgroup name. Second attempt (clean -c1 boot f67a72a1-a9d0-47f6-9dfb-31b14c306d05, tainted 0, cgroup cache_ext_c1_smoke): unchanged F1 FIFO loader attached at 14:56:47 (init ok) and detached at 14:56:57 (unreg, no oops, no stuck process); the loop then aborted before the other three loaders ran, caused by the test command, not the kernel: timeout was the pipeline's process-group leader, so its kill(0, SIGINT) also killed grep, and interactive bash aborts the loop when a foreground job dies of SIGINT, so S3FIFO fifo/shadow/audit loads are still untested. Third attempt (same boot, 2026-11-27 15:04:55-15:05:35, cgroup cache_ext_c1_smoke, empty watch dir, 10 s each, timeout --foreground): PASS, all rc=0, four clean register/unregister pairs, no oops. (1) installed F1 FIFO loader; (2) installed F1 S3FIFO loader, ghost_backend=kernel_fifo capacity=4000000; (3) C1 shadow build, ghost_key=scalar, ghost_backend=native_shadow_c1 window=4000000, [S3FIFO shadow] start/final lines; (4) C1 audit build, ghost_key=folio_g3, kernel_fifo shadow_audit=1, shadow_audit and shadow_hist lines. All counters 0: load/unload only, no I/O. Observation: the installed policies/cache_ext_s3fifo.out prints no 'S3FIFO ghost_key=' line although the current local cache_ext_s3fifo.c does, so that binary predates the current loader source.",
+    "audit_run": "2026-11-27 run 20261127a (results/blocks/c1_shadow_audit_20261127a, boot f67a72a1-a9d0-47f6-9dfb-31b14c306d05, audit build from policies_r2_w4000000): PASS, 7 MSR traces, all exited 0, all counter checks pass. Memcg-limit traces: FIFO-ghost and shadow decisions agree on 100% of adds at window 4000000 (src2_1 99.95%: 5,051 hits beyond 4M); fifo_hit_no_shadow = 0 and shadow_only = 0 everywhere. prn_1 (global reclaim): all 992,357 FIFO-ghost hits had a foreign or stale shadow, so C1 rejects them. ghost_window kept at 4000000.",
+    "ab_same_boot": "2026-11-27 run 20261127T163936Z (results/blocks/c1_shadow_ab_20261127T163936Z, boot f67a72a1-a9d0-47f6-9dfb-31b14c306d05, MGLRU 0, budget mode 1; loaders policies_r2_ab_w4000000 fifo 75c353e2..., shadow bb90d4a9..., matching manifest.json): PASS, 7 traces x 8 arms (ABBA, BAAB), all exited 0, all arms pass analyze_c1_shadow_ab.py, kernel.after.json equal to kernel.before.json for every trace. Shadow vs fifo: CPU per request lower on all 7 traces, every shadow arm below every fifo arm, 0.23-0.40 us per reclaimed page (-1.5 to -3.3% at 0.3-0.75 pages/request, -8.1% on src2_1, -5.7% on prn_1); memcg-limit traces make the same decisions (device reads and refaults within 0.26%); throughput within run-to-run spread on 5 traces, src2_1 +9.3% but bimodal and unresolved; prn_1 shadow arm had 0 ghost hits (all foreign) with device reads -0.48% and throughput +3.5% (+1.3% without the first arm). Kernel decode cost not measured (both arms decode)."
+  },
+  "revisions": [
+    {
+      "date": "2026-11-27",
+      "what": "policy patch r2: shadow_diag becomes an anonymous struct (bpftool skeleton only forward-declares named structs); loader histogram pointer uses the skeleton u64 type",
+      "why": "r1 loader failed to compile on tashi123: incomplete element type struct shadow_diag",
+      "superseded_policy_patch_sha256": "818d55b1519495e80e93ca6d9ca56fbdcae3f1ed36b5e03b1253ee925b3997a8",
+      "superseded_copy": "results/analysis/native_shadow_ghost_c1/superseded/policy_patch_r1.patch",
+      "kernel_patch": "unchanged; the built and installed -c1 kernel is not affected"
+    }
+  ]
+}

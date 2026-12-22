@@ -1,0 +1,87 @@
+{
+  "candidate": "L1s1: reclaim shortfall on L1 (capped forced walk in the policy list order; optional second policy call), vmscan.cache_ext_shortfall_mode",
+  "base": "F1 + C1 + L1",
+  "base_record": {
+    "results/analysis/lruvec_l1/record.json": "5ccafc81ab0c4f3ab221269d91eb5ec50e55c1e10668e12a7321e22b0bb1b834"
+  },
+  "base_patches": {
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1.patch": "878524a7c58e990e16ea7e1c1fe889bbf4debc4dbe8f7e91a697d93d7eceadec",
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1_policy.patch": "bb9919137c54e6ade72a3ec73c655eff72b2643441abc78193c5e36ffea953ab"
+  },
+  "candidate_release": "6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1s1",
+  "debug_release": "6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1s1dbg",
+  "proposal": "scripts/L1_SHORTFALL_PROPOSAL.en.md",
+  "patches": {
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1s1.patch": "21c756e3cedc2bc0f95a7190016073545909d3a327e25c1e0c9f35452455be02",
+    "patches/6.6.8-cache-ext-budgetmode1-b1-delsplit2-g2-g3-f1-c1-l1s1_policy.patch": "c5f355570b44f344aaae64295bafca8a976509baf4832822b7fccf37e6e7d8c0"
+  },
+  "base_sources": {
+    "linux/include/linux/cache_ext.h": "5c25ca1db199c684aef747388e060c5a563f58bf248428f01588c1480dc4ea66",
+    "linux/mm/cache_ext.c": "f8902e56f417acf9df6d5560373c69d63fea24598fefd8383d74cc95db972d6a",
+    "linux/mm/cache_ext_ds.c": "a6ab2e7497440d0242bac466b46ff559a75827203e816374d3990eafe03efe03",
+    "linux/mm/cache_ext_lruvec.c": "4a2aa44617a9b9b1e6d70500fba6521c3602b0b678f4aea5dd1ce4d6869fe398",
+    "linux/mm/vmscan.c": "c6498406daf52c0dd2695c6c51c2c8b5f5a68e442050db5db728c8258d9c338c",
+    "policies/Makefile": "787ca77c54b0ae5c5d5501a216ef03793189a4994a70f21eda087d7c05819a94",
+    "policies/cache_ext_l1_torture.bpf.c": "74062302edc5c4e984399dbe62bc7b85382ae09610d19fb92126c745535d7b4d",
+    "policies/cache_ext_l1_torture.c": "778cabe082d094f7a2115f0df9e5e76613084f80e936311c44699c921bdd2152",
+    "policies/cache_ext_lib.bpf.h": "d944d99723f5d02dffa46fa64d4f61b122e86047d4e5bf0f25b708d00d969bfa",
+    "policies/cache_ext_s3fifo.bpf.c": "a414a9bec657edcc73a39a2664c22964dd4254f7eee4d58f1761d71bb9eeb19d"
+  },
+  "l1s1_sources": {
+    "linux/include/linux/cache_ext.h": "988ecd70c9824c91c187fac89d758caef41ab1c385840839522452cf1a9a4649",
+    "linux/mm/cache_ext.c": "3770ad382985fca44b5eb70c00eb5b713b2173621893738110d63ac2723cc0a5",
+    "linux/mm/cache_ext_ds.c": "9c65642ab8b46b0cb8094736bd9cb8e1edf80eff46fb3424103d343961b409a0",
+    "linux/mm/cache_ext_lruvec.c": "83c6d9ad3bc7e0f4b8a5be8c77fcb21f34e119df01aa385ce74178f428fb151f",
+    "linux/mm/vmscan.c": "7e45f0fad9b83e7efd1a58fd2302f91253df01d4e6824d29bc43c1e6414b9655",
+    "policies/Makefile": "889d258b00ea255185199966cee4fef21be7af5c81caae65f92348c73c1c6ad9",
+    "policies/cache_ext_l1_torture.bpf.c": "b188103cfef41187abb9f4d6f04db598c9964642e9e5bb7ad7bfb4db997efbde",
+    "policies/cache_ext_l1_torture.c": "e51477b7c0934e5e83a133ba3bfa073e2f2eda897a88ce8164d347f4afa5f7f8",
+    "policies/cache_ext_lib.bpf.h": "f247bc6381dfc410d02592c27831080a837aeb67b9316658687ba292ae90262d",
+    "policies/cache_ext_s3fifo.bpf.c": "0ff6c438aa833592a6dcee6eac6285b4241a3db3741f40906f3f8a7dbdd807de"
+  },
+  "identity_sources": {
+    "linux/include/linux/cache_ext.h": "988ecd70c9824c91c187fac89d758caef41ab1c385840839522452cf1a9a4649",
+    "linux/include/linux/memcontrol.h": "49ae81a2ebf9e56aee2d86b6f1f5d40605172e83cdc7c54b33e865f9b7267fc2",
+    "linux/include/linux/pagemap.h": "61e20f80198f3bc7fad768c7760f526a0869ca281e40bb04a49dd8b61c9720bd",
+    "linux/mm/memcontrol.c": "2bae76e33c9b2a0fc9f204666d3a547a788e2d16f5394ba2d5f776cdda12edcb",
+    "linux/mm/filemap.c": "db5851def94ef58ed845fa400327a60538e0c6433dc487cfe56c50684b2ada01",
+    "linux/mm/vmscan.c": "7e45f0fad9b83e7efd1a58fd2302f91253df01d4e6824d29bc43c1e6414b9655",
+    "linux/mm/cache_ext_ds.c": "9c65642ab8b46b0cb8094736bd9cb8e1edf80eff46fb3424103d343961b409a0",
+    "linux/.config": "52a0c162f14dd87192526f78ce4b0d7eaad07b0cf14d171bc67423c6a786269b",
+    "linux/mm/cache_ext_ghost.c": "5a9ed9b87adfc5f886a0297025800a69a6439079c9b79c1f8d1393606cd1e344",
+    "linux/mm/cache_ext_ghost_fifo_core.h": "f574de2a4ee2fe7544746419f365c4bafbad430f27e73ebf5830a7d046138e5d",
+    "linux/include/linux/mm_types.h": "f4ad17482c8762f2fc65dcd7470fe3082f75af89f4faacbe6ae37fd2172bad8f",
+    "linux/include/linux/swap.h": "deb255b9bf04d5b238d2883ea4284e20018ce52c98f5214efab2a197824f6757",
+    "linux/mm/workingset.c": "e2dbfdd30d083ef97532ffefeba57c834a8076a799aa226533a6d9f11c9599ac",
+    "linux/include/linux/mm_inline.h": "c5b6ad865de7a1490a462a31676378a8aea14163321fd507250069cf5023f296",
+    "linux/include/linux/mmzone.h": "bfbaf4b68e408a47286c0c1e3db5ed5ceaf85f5b2347201e168ce8bee844f2f2",
+    "linux/mm/Makefile": "308e0acfbdcd4bb8625b745500198ec547aa64bbf29abf0ebdc8227b5f72b588",
+    "linux/mm/cache_ext.c": "3770ad382985fca44b5eb70c00eb5b713b2173621893738110d63ac2723cc0a5",
+    "linux/mm/huge_memory.c": "87059dabe62f3965db23df620fb5b378717cf06c92e4c438dfa6eacc86cec8b7",
+    "linux/mm/internal.h": "ddf822339c0b175d220e9eeefdb38274847ae8075b2ed3982ea53260b1c3eba6",
+    "linux/mm/migrate.c": "c0725a896c3c430a59afafc3cd89aa3c12a5b38449902f6433d6a41ad740ac03",
+    "linux/mm/mmzone.c": "a1f51ac222ab8490473ddafd1849867950b2a31f5ba88dc87df8e650e1539420",
+    "linux/mm/page_alloc.c": "b4295776d19b9d07722a00b47ae70d35c1c108eed524ecec5294e9717cdf75b6",
+    "linux/mm/swap.c": "30c6ec7137eb680d9fccdd5e51ee9e53dc655dc27447516b83e886253ae723df",
+    "linux/include/linux/cache_ext_state.h": "a6f785241d7fed6eacad4c8cd24ce99fdf59de2da37dc5cfaf3927dd7c14dc9c",
+    "linux/mm/cache_ext_internal.h": "dc6e4f74900dba0c7be2f0d0241558c50f3c8a2435b08e4bddaa4ad8593c92f8",
+    "linux/mm/cache_ext_lruvec.c": "83c6d9ad3bc7e0f4b8a5be8c77fcb21f34e119df01aa385ce74178f428fb151f"
+  },
+  "validation": {
+    "patch_forward_reverse_exact": "NOT_RUN (run check-patch)",
+    "kernel_objects": "NOT_RUN",
+    "unit_tests": "NOT_RUN (scripts/tests/test_l1s1_reclaim.py needs cc)",
+    "bpf_build_and_verifier_load": "NOT_RUN",
+    "smoke": "NOT_RUN",
+    "torture": "NOT_RUN"
+  },
+  "revisions": [
+    {
+      "date": "2026-12-15",
+      "change": "l1s1 policy patch: typedef int64_t s64 in the torture loader (the bpftool skeleton declares the order probes as s64). Kernel patch unchanged.",
+      "reason": "build-policies failed compiling cache_ext_l1_torture.out (results/analysis/lruvec_l1s1/policies_w4000000/torture/build.log)",
+      "previous_policy_patch_sha256": "d11b4bce832a47c8515e0b3c2ff4c141ae9cb537898470c4df81faa1900b67ce",
+      "previous_torture_loader_sha256": "ff3e2783c45e572742ac9f54143e7da29830f520ff7878107098a95b5ee4faa6"
+    }
+  ]
+}
